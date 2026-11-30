@@ -38,6 +38,20 @@ class HooteryAgent
     public const string SECRET_PARAMETER_PATTERN = '/token|signature|secret|hash|password|key/i';
 
     /**
+     * The grouping path of every request no route matched, so made-up
+     * addresses fold into one row instead of one per address.
+     */
+    public const string UNMATCHED_PATH = '(no route)';
+
+    /**
+     * A segment of a request no route matched that is safe to send: an
+     * optional leading dot, then words of at most 20 lowercase letters
+     * joined by "-", "_" or ".". Anything else may be a secret and is sent
+     * as {*}; an allow-list, so a secret of an unforeseen shape is masked too.
+     */
+    public const string PLAIN_SEGMENT_PATTERN = '/^\.?[a-z]{1,20}(?:[-_.][a-z]{1,20})*$/';
+
+    /**
      * The events recorded since the last send.
      *
      * @var list<array<string, mixed>>
@@ -136,27 +150,33 @@ class HooteryAgent
     /**
      * The request as an ingest event. The path is the route pattern, so all
      * visits to one page group together; the real path goes in the payload,
-     * and the query string is never sent.
+     * and the query string is never sent. A request no route matched (the
+     * fallback route included) is grouped under one fixed path instead.
      *
      * @return array<string, mixed>
      */
     private function requestEvent(CarbonInterface $startedAt, CarbonInterface $handledAt, Request $request, Response $response): array
     {
         $route = $request->route();
+        $matchedRoute = $route instanceof Route && ! $route->isFallback ? $route : null;
         $realPath = '/'.ltrim($request->path(), '/');
+        $urlPath = $matchedRoute instanceof Route
+            ? ['url_path' => $this->maskSecretParameters($realPath, $matchedRoute)]
+            : $this->cleanUnmatchedPath($realPath);
 
         $event = [
             'type' => 'request',
             'trace_id' => $this->traceId(),
             'occurred_at' => $startedAt->copy()->utc()->format('Y-m-d\TH:i:s.u\Z'),
             'method' => $request->getMethod(),
-            'path' => mb_substr($route instanceof Route ? '/'.ltrim($route->uri(), '/') : $realPath, 0, self::MAX_PATH_CHARACTERS),
+            'path' => mb_substr($matchedRoute instanceof Route ? '/'.ltrim($matchedRoute->uri(), '/') : self::UNMATCHED_PATH, 0, self::MAX_PATH_CHARACTERS),
             'status_code' => $response->getStatusCode(),
             'duration_ms' => (int) round(abs($startedAt->diffInMilliseconds($handledAt))),
             'payload' => [
-                'url_path' => mb_substr($route instanceof Route ? $this->maskSecretParameters($realPath, $route) : $realPath, 0, self::MAX_PATH_CHARACTERS),
-                'route_name' => $route instanceof Route ? $route->getName() : null,
-                'route_action' => $route instanceof Route ? $route->getActionName() : null,
+                ...$urlPath,
+                'url_path' => mb_substr($urlPath['url_path'], 0, self::MAX_PATH_CHARACTERS),
+                'route_name' => $matchedRoute?->getName(),
+                'route_action' => $matchedRoute?->getActionName(),
                 'peak_memory_bytes' => memory_get_peak_usage(true),
             ],
         ];
@@ -195,6 +215,33 @@ class HooteryAgent
         }, $route->uri());
 
         return '/'.ltrim((string) $path, '/');
+    }
+
+    /**
+     * The real path of a request no route matched, each segment that is not
+     * plain words (PLAIN_SEGMENT_PATTERN) sent as {*}. With masking switched
+     * off, the raw path instead, with the positions of the segments that
+     * would be masked, counted from the first segment after the slash.
+     *
+     * @return array{url_path: string, masked_segments?: list<int>}
+     */
+    private function cleanUnmatchedPath(string $realPath): array
+    {
+        $segments = $realPath === '/' ? [] : explode('/', ltrim($realPath, '/'));
+        $maskedSegments = array_keys(array_filter(
+            $segments,
+            fn (string $segment): bool => preg_match(self::PLAIN_SEGMENT_PATTERN, $segment) !== 1,
+        ));
+
+        if (! config()->boolean('hootery.mask', true)) {
+            return ['url_path' => $realPath, 'masked_segments' => $maskedSegments];
+        }
+
+        foreach ($maskedSegments as $position) {
+            $segments[$position] = '{*}';
+        }
+
+        return ['url_path' => '/'.implode('/', $segments)];
     }
 
     /**

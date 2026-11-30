@@ -44,4 +44,14 @@ return [
 
     'timeout' => (float) env('HOOTERY_TIMEOUT', 0.5),
 
+    /*
+    | A request no route matched has no pattern to tell its secrets apart,
+    | so its real path keeps only segments of plain lowercase words and
+    | sends each other segment as {*}. Switched off, the raw path goes out
+    | with the positions it would mask, to prove the rule: that sends real
+    | secrets, so switch it off for local testing only.
+    */
+
+    'mask' => filter_var(env('HOOTERY_MASK', true), FILTER_VALIDATE_BOOL),
+
 ];

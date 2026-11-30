@@ -55,6 +55,7 @@ HOOTERY_TOKEN=1|xxxxxxxx
 | `HOOTERY_TOKEN` | none | The token issued for this project and environment. |
 | `HOOTERY_CONNECT_TIMEOUT` | `0.2` | Seconds to reach the server before the post is given up. |
 | `HOOTERY_TIMEOUT` | `0.5` | Seconds the whole post may take before it is given up. |
+| `HOOTERY_MASK` | `true` | Cleans the real path of a request no route matched (see below). `false` sends it raw with the positions it would mask, to check the rule; **local testing only**, since it sends real secrets. |
 
 The agent stays silent until it has both a URL and a token, so installing the package alone never affects the app.
 
@@ -89,6 +90,8 @@ Laravel runs the request lifecycle in feature tests too, so with `HOOTERY_URL` a
 Nothing needs calling: once configured, the agent hooks into Laravel's HTTP kernel and exception handler.
 
 **Requests.** After every response is sent, one `request` event: method, the route pattern as `path` (`/tournaments/{tournament}`, so all visits to one page group together), status code, duration (until the app has its response, so the work after it is left out) and start time (UTC, microseconds). The payload adds the real path (`/tournaments/17`), the route name and action, and the request's peak memory. The query string is never sent, and the value of a route parameter whose name looks secret (`token`, `signature`, `secret`, `hash`, `password`, `key`) is replaced by its name, so a password-reset link arrives as `/reset-password/{token}`. Paths are cut at 2048 characters.
+
+A request no route matched (a 404, or one caught by a fallback route) has no pattern to tell its secrets apart, so all of them share the path `(no route)` and their real path keeps only plain segments: an optional leading dot, then words of at most 20 lowercase letters joined by `-`, `_` or `.`. Every other segment is sent as `{*}`, so `/wp-login.php` and `/.env` arrive as they are, while `/score/123/aZ9kQ…` arrives as `/score/{*}/{*}`. With `HOOTERY_MASK=false` the raw path goes out instead, with `masked_segments` listing the positions the rule would mask.
 
 **Exceptions.** Every exception the app reports, as an `exception` event: class, message (up to 65 535 characters), code, file and line, the PHP and Laravel versions, and a trace of up to 50 frames naming places and calls only, never argument values. Paths are relative to the app. An exception thrown while rendering a view is unwrapped to its real cause. A fatal error (out of memory, a time limit) is sent at once, since the request it ends never finishes.
 
