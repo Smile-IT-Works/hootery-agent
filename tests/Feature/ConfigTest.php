@@ -57,3 +57,25 @@ it('reads the usual ways of writing on and off in HOOTERY_ENABLED', function (st
     ['true', true], ['1', true], ['on', true], ['yes', true],
     ['false', false], ['0', false], ['off', false], ['no', false],
 ]);
+
+it('switches masking off only for the usual ways of writing off in HOOTERY_MASK, so a typo or an empty value keeps it on', function (?string $value, bool $mask) {
+    if ($value !== null) {
+        $_SERVER['HOOTERY_MASK'] = $_ENV['HOOTERY_MASK'] = $value;
+    }
+
+    $config = require dirname(__DIR__, 2).'/config/hootery.php';
+
+    unset($_SERVER['HOOTERY_MASK'], $_ENV['HOOTERY_MASK']);
+    expect($config['mask'])->toBe($mask);
+})->with([
+    'unset' => [null, true],
+    'true' => ['true', true],
+    'empty' => ['', true],
+    'a typo' => ['ture', true],
+    'false' => ['false', false],
+    'false in brackets' => ['(false)', false],
+    'zero' => ['0', false],
+    'off' => ['off', false],
+    'no' => ['no', false],
+    'off in capitals' => ['OFF', false],
+]);

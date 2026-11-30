@@ -73,7 +73,7 @@ it('groups the requests no route matched under one path, with their real path cl
         ->url_path->toBe($expected)
         ->route_name->toBeNull()
         ->route_action->toBeNull()
-        ->not->toHaveKey('masked_segments');
+        ->and(sentEvents()[0]['payload'])->not->toHaveKey('masked_segments');
 })->with([
     'a probed file' => ['/wp-login.php', '/wp-login.php'],
     'a slug' => ['/blog/how-to-install-laravel', '/blog/how-to-install-laravel'],
@@ -125,7 +125,28 @@ it('still masks a secret route parameter while masking is off', function () {
 
     expect(sentEvents()[0]['payload'])
         ->url_path->toBe('/reset-password/{token}')
-        ->not->toHaveKey('masked_segments');
+        ->and(sentEvents()[0]['payload'])->not->toHaveKey('masked_segments');
+});
+
+it('cleans the real path of a route whose parameter takes slashes, as it does for one no route matched', function () {
+    Route::get('/app/{any}', fn () => 'app')->where('any', '.*')->name('app');
+
+    $this->get('/app/reset/AbCdEf123secret')->assertOk();
+
+    expect(sentEvents()[0])
+        ->path->toBe('/app/{any}')
+        ->and(sentEvents()[0]['payload'])
+        ->url_path->toBe('/app/reset/{*}')
+        ->route_name->toBe('app')
+        ->and(sentEvents()[0]['payload'])->not->toHaveKey('masked_segments');
+});
+
+it('sends a route parameter that cannot take slashes as it is', function () {
+    Route::get('/codes/{code}', fn () => 'code')->where('code', '[A-Za-z0-9]+');
+
+    $this->get('/codes/AbC123')->assertOk();
+
+    expect(sentEvents()[0]['payload']['url_path'])->toBe('/codes/AbC123');
 });
 
 it('records the status code and method of any request', function () {
