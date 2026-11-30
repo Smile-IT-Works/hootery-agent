@@ -49,9 +49,10 @@ return [
     | so its real path keeps only segments of plain lowercase words and
     | sends each other segment as {*}. Switched off, the raw path goes out
     | with the positions it would mask, to prove the rule: that sends real
-    | secrets, so switch it off for local testing only.
+    | secrets, so switch it off for local testing only. Only false, 0, off
+    | or no switches it off, so an empty value or a typo keeps it on.
     */
 
-    'mask' => filter_var(env('HOOTERY_MASK', true), FILTER_VALIDATE_BOOL),
+    'mask' => env('HOOTERY_MASK') !== false && preg_match('/^(0|off|no)$/i', (string) env('HOOTERY_MASK')) !== 1,
 
 ];

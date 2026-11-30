@@ -151,7 +151,9 @@ class HooteryAgent
      * The request as an ingest event. The path is the route pattern, so all
      * visits to one page group together; the real path goes in the payload,
      * and the query string is never sent. A request no route matched (the
-     * fallback route included) is grouped under one fixed path instead.
+     * fallback route included) is grouped under one fixed path instead. The
+     * real path of such a request, or of a route with a parameter that takes
+     * slashes (a catch-all), is cleaned to plain segments.
      *
      * @return array<string, mixed>
      */
@@ -160,7 +162,7 @@ class HooteryAgent
         $route = $request->route();
         $matchedRoute = $route instanceof Route && ! $route->isFallback ? $route : null;
         $realPath = '/'.ltrim($request->path(), '/');
-        $urlPath = $matchedRoute instanceof Route
+        $urlPath = $matchedRoute instanceof Route && ! $this->isCatchAll($matchedRoute)
             ? ['url_path' => $this->maskSecretParameters($realPath, $matchedRoute)]
             : $this->cleanUnmatchedPath($realPath);
 
@@ -215,6 +217,21 @@ class HooteryAgent
         }, $route->uri());
 
         return '/'.ltrim((string) $path, '/');
+    }
+
+    /**
+     * Whether a parameter of the route takes slashes (`->where('any', '.*')`),
+     * so the route's pattern says nothing about the shape of its real paths.
+     */
+    private function isCatchAll(Route $route): bool
+    {
+        foreach ($route->wheres as $constraint) {
+            if (is_string($constraint) && @preg_match('~^(?:'.$constraint.')$~', 'a/b') === 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
