@@ -63,12 +63,69 @@ it('never sends the query string', function () {
     expect(json_encode(sentEvents()))->not->toContain('secret-token');
 });
 
-it('records the real path of a request no route matched', function () {
-    $this->get('/no-such-page')->assertNotFound();
+it('groups the requests no route matched under one path, with their real path cleaned to plain words', function (string $path, string $expected) {
+    $this->get($path)->assertNotFound();
 
     expect(sentEvents()[0])
-        ->path->toBe('/no-such-page')
-        ->status_code->toBe(404);
+        ->path->toBe('(no route)')
+        ->status_code->toBe(404)
+        ->and(sentEvents()[0]['payload'])
+        ->url_path->toBe($expected)
+        ->route_name->toBeNull()
+        ->route_action->toBeNull()
+        ->not->toHaveKey('masked_segments');
+})->with([
+    'a probed file' => ['/wp-login.php', '/wp-login.php'],
+    'a slug' => ['/blog/how-to-install-laravel', '/blog/how-to-install-laravel'],
+    'a dotfile' => ['/.env', '/.env'],
+    'a dotfolder' => ['/.git/config', '/.git/config'],
+    'an id and a token' => ['/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE', '/score/{*}/{*}'],
+    'capitals' => ['/users/42/Edit', '/users/{*}/{*}'],
+    'digits in a file name' => ['/backup2024.zip', '/{*}'],
+    'a jwt' => ['/auth/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpM', '/auth/{*}'],
+    'a lowercase word longer than any real one' => ['/abcdefghijklmnopqrstu', '/{*}'],
+    'an encoded value' => ['/files/my%20report', '/files/{*}'],
+]);
+
+it('never sends what it cleaned out of a request no route matched', function () {
+    $this->get('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')->assertNotFound();
+
+    expect(json_encode(sentEvents()))->not->toContain('aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE');
+});
+
+it('treats a request caught by the fallback route as one no route matched', function () {
+    Route::fallback(fn () => response('Not here', 404))->name('fallback');
+
+    $this->get('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')->assertNotFound();
+
+    expect(sentEvents()[0])
+        ->path->toBe('(no route)')
+        ->and(sentEvents()[0]['payload'])
+        ->url_path->toBe('/score/{*}/{*}')
+        ->route_name->toBeNull();
+});
+
+it('sends the raw path of a request no route matched, with the segments it would clean, while masking is off', function () {
+    config(['hootery.mask' => false]);
+
+    $this->get('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')->assertNotFound();
+
+    expect(sentEvents()[0])
+        ->path->toBe('(no route)')
+        ->and(sentEvents()[0]['payload'])
+        ->url_path->toBe('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')
+        ->masked_segments->toBe([1, 2]);
+});
+
+it('still masks a secret route parameter while masking is off', function () {
+    config(['hootery.mask' => false]);
+    Route::get('/reset-password/{token}', fn () => 'reset');
+
+    $this->get('/reset-password/live-reset-token-123')->assertOk();
+
+    expect(sentEvents()[0]['payload'])
+        ->url_path->toBe('/reset-password/{token}')
+        ->not->toHaveKey('masked_segments');
 });
 
 it('records the status code and method of any request', function () {
@@ -206,7 +263,9 @@ it('masks secrets carried in the path, such as a password reset token', function
 });
 
 it('cuts a path longer than the server accepts', function () {
-    $this->get('/'.str_repeat('a', 3000))->assertNotFound();
+    Route::get('/'.str_repeat('a', 3000), fn () => 'ok');
+
+    $this->get('/'.str_repeat('a', 3000))->assertOk();
 
     expect(mb_strlen(sentEvents()[0]['path']))->toBe(2048)
         ->and(mb_strlen(sentEvents()[0]['payload']['url_path']))->toBe(2048);
