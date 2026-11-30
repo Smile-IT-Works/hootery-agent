@@ -6,13 +6,13 @@ Captures requests and exceptions and sends them to a Hootery cloud.
 
 ## Installation
 
-The package is private, so Composer fetches it from its GitHub repository. Add the repository to the app's `composer.json`:
+The package is not on Packagist, so Composer fetches it from its GitHub repository. Add the repository to the app's `composer.json`:
 
 ```json
 "repositories": [
     {
         "type": "vcs",
-        "url": "git@github.com:Smile-IT-Works/hootery-agent.git"
+        "url": "https://github.com/Smile-IT-Works/hootery-agent"
     }
 ]
 ```
@@ -22,8 +22,6 @@ Then require it:
 ```bash
 composer require siw/hootery-agent:dev-main
 ```
-
-The machine that runs `composer install` (a developer's laptop, a deploy server) needs read access to that repository.
 
 You may publish all of the package's resources at once:
 
@@ -55,7 +53,7 @@ HOOTERY_TOKEN=1|xxxxxxxx
 | `HOOTERY_TOKEN` | none | The token issued for this project and environment. |
 | `HOOTERY_CONNECT_TIMEOUT` | `0.2` | Seconds to reach the server before the post is given up. |
 | `HOOTERY_TIMEOUT` | `0.5` | Seconds the whole post may take before it is given up. |
-| `HOOTERY_MASK` | `true` | Cleans the real path of a request no route matched (see below). `false` sends it raw with the positions it would mask, to check the rule; **local testing only**, since it sends real secrets. |
+| `HOOTERY_MASK` | `true` | Cleans the real path of a request no route matched, or of a catch-all route (see below). `false`, `0`, `off` or `no` sends it raw with the positions it would mask, to check the rule; **local testing only**, since it sends real secrets. |
 
 The agent stays silent until it has both a URL and a token, so installing the package alone never affects the app.
 
