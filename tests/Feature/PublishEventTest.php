@@ -94,6 +94,18 @@ it('drops a name the server would refuse and logs it', function (string $name) {
     'a trailing separator' => ['registered.'],
     'other characters' => ['user@registered'],
     '65 characters' => [str_repeat('a', 65)],
+    'a trailing newline' => ["user.registered\n"],
+]);
+
+it('drops a name that is not a string, without throwing', function (mixed $name) {
+    Queue::fake();
+
+    Hootery::event($name);
+
+    Queue::assertNothingPushed();
+})->with([
+    'null' => [null],
+    'an array' => [['user.registered']],
 ]);
 
 it('logs invalid names at most once every ten minutes', function () {

@@ -59,7 +59,7 @@ class HooteryAgent
      * An event name the server accepts: lowercase words and digits joined
      * by single dots, dashes or underscores, such as user.registered.
      */
-    public const string EVENT_NAME_PATTERN = '/^[a-z0-9]+([._-][a-z0-9]+)*$/';
+    public const string EVENT_NAME_PATTERN = '/^[a-z0-9]+([._-][a-z0-9]+)*$/D';
 
     public const int MAX_EVENT_NAME_CHARACTERS = 64;
 
@@ -103,20 +103,21 @@ class HooteryAgent
      * user.registered. Its uuid and time are taken now; the job that sends
      * it is pushed only once the open database transactions commit, so a
      * rolled-back fact never counts, and never at all while the agent is
-     * not enabled. A name the server would refuse is dropped with a log line.
+     * not enabled. A name the server would refuse, or one that is not a
+     * string at all, is dropped with a log line.
      * Never throws: a full queue or a missing connection loses the event,
      * never the app's own work.
      */
-    public function event(string $name): void
+    public function event(mixed $name): void
     {
         try {
             if (! $this->isEnabled()) {
                 return;
             }
 
-            if (strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
+            if (! is_string($name) || strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
                 $this->warnOnce('hootery-agent:invalid-event-name', 'Hootery agent dropped an event with an invalid name', [
-                    'name' => $name,
+                    'name' => is_string($name) ? $name : get_debug_type($name),
                 ]);
 
                 return;

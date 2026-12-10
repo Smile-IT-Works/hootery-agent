@@ -110,3 +110,18 @@ it('sends nothing once the agent was switched off before the job ran', function 
 
     Http::assertNothingSent();
 });
+
+it('waits for the server as long as the event timeout allows, not the request budget', function () {
+    config(['hootery.event_timeout' => 2.5]);
+    $options = [];
+    Http::fake(function (Request $request, array $sent) use (&$options) {
+        $options = $sent;
+
+        return Http::response(['accepted' => 1, 'rejected' => 0], 202);
+    });
+
+    sendEventOnAttempt();
+
+    expect($options['timeout'])->toBe(2.5)
+        ->and($options['connect_timeout'])->toBe(2.5);
+});
