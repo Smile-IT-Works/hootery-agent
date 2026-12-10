@@ -17,14 +17,14 @@ use Symfony\Component\HttpFoundation\Response;
 use Throwable;
 
 /**
- * Collects this app's events during a request and sends them to the Hootery
+ * Collects this app's signals during a request and sends them to the Hootery
  * server once the response has gone out. A failed send is dropped, never
  * retried and never reported, so the agent can neither slow the app down for
  * long nor break it, nor loop on its own errors.
  */
 class HooteryAgent
 {
-    public const int MAX_BUFFERED_EVENTS = 100;
+    public const int MAX_BUFFERED_SIGNALS = 100;
 
     public const int MAX_TRACE_FRAMES = 50;
 
@@ -52,14 +52,14 @@ class HooteryAgent
     public const string PLAIN_SEGMENT_PATTERN = '/^\.?[a-z]{1,20}(?:[-_.][a-z]{1,20})*$/';
 
     /**
-     * The events recorded since the last send.
+     * The signals recorded since the last send.
      *
      * @var list<array<string, mixed>>
      */
-    private array $events = [];
+    private array $signals = [];
 
     /**
-     * The id shared by every event recorded until the next send, which links
+     * The id shared by every signal recorded until the next send, which links
      * a request to the exceptions that happened in it.
      */
     private ?string $traceId = null;
@@ -86,7 +86,7 @@ class HooteryAgent
      * happened in. Called by the exception handler, so exceptions the app
      * does not report are never seen. A process without web requests (a
      * queue worker, a console command) records nothing, as nothing would
-     * send it; in a request the buffer keeps only the newest events.
+     * send it; in a request the buffer keeps only the newest signals.
      */
     public function exceptionReported(Throwable $exception): void
     {
@@ -95,10 +95,10 @@ class HooteryAgent
                 return;
             }
 
-            $this->events[] = $this->exceptionEvent($exception);
+            $this->signals[] = $this->exceptionSignal($exception);
 
-            if (count($this->events) > self::MAX_BUFFERED_EVENTS) {
-                array_shift($this->events);
+            if (count($this->signals) > self::MAX_BUFFERED_SIGNALS) {
+                array_shift($this->signals);
             }
 
             // A fatal error (memory, time limit) is reported at shutdown, and
@@ -135,20 +135,20 @@ class HooteryAgent
             }
 
             if (! $request->is(...(array) config('hootery.ignore_paths', []))) {
-                $this->events[] = $this->requestEvent($startedAt, $handledAt, $request, $response);
+                $this->signals[] = $this->requestSignal($startedAt, $handledAt, $request, $response);
             }
 
-            if ($this->events !== []) {
+            if ($this->signals !== []) {
                 $this->send();
             }
         } catch (Throwable) {
-            $this->events = [];
+            $this->signals = [];
             $this->traceId = null;
         }
     }
 
     /**
-     * The request as an ingest event. The path is the route pattern, so all
+     * The request as an ingest signal. The path is the route pattern, so all
      * visits to one page group together; the real path goes in the payload,
      * and the query string is never sent. A request no route matched (the
      * fallback route included) is grouped under one fixed path instead. The
@@ -157,7 +157,7 @@ class HooteryAgent
      *
      * @return array<string, mixed>
      */
-    private function requestEvent(CarbonInterface $startedAt, CarbonInterface $handledAt, Request $request, Response $response): array
+    private function requestSignal(CarbonInterface $startedAt, CarbonInterface $handledAt, Request $request, Response $response): array
     {
         $route = $request->route();
         $matchedRoute = $route instanceof Route && ! $route->isFallback ? $route : null;
@@ -166,7 +166,7 @@ class HooteryAgent
             ? ['url_path' => $this->maskSecretParameters($realPath, $matchedRoute)]
             : $this->cleanUnmatchedPath($realPath);
 
-        $event = [
+        $signal = [
             'type' => 'request',
             'trace_id' => $this->traceId(),
             'occurred_at' => $startedAt->copy()->utc()->format('Y-m-d\TH:i:s.u\Z'),
@@ -187,7 +187,7 @@ class HooteryAgent
         // resetting it makes the next request report its own.
         memory_reset_peak_usage();
 
-        return $event;
+        return $signal;
     }
 
     /**
@@ -271,7 +271,7 @@ class HooteryAgent
     }
 
     /**
-     * The trace id of the events being recorded, started with the first one.
+     * The trace id of the signals being recorded, started with the first one.
      */
     private function traceId(): string
     {
@@ -279,13 +279,13 @@ class HooteryAgent
     }
 
     /**
-     * The exception as an ingest event. A view exception is unwrapped to the
+     * The exception as an ingest signal. A view exception is unwrapped to the
      * exception that caused it. The trace names places and calls only, never
      * argument values, and paths are relative to the app.
      *
      * @return array<string, mixed>
      */
-    private function exceptionEvent(Throwable $exception): array
+    private function exceptionSignal(Throwable $exception): array
     {
         while ($exception instanceof ViewException && $exception->getPrevious() !== null) {
             $exception = $exception->getPrevious();
@@ -310,7 +310,7 @@ class HooteryAgent
 
     /**
      * The exception's stack, newest call first, as "file:line" and the call
-     * made there, capped so the event stays within the server's size limit.
+     * made there, capped so the signal stays within the server's size limit.
      *
      * @return list<array{file: string, call: string}>
      */
@@ -344,14 +344,14 @@ class HooteryAgent
     }
 
     /**
-     * Post the recorded events to the server and forget them, whatever the
+     * Post the recorded signals to the server and forget them, whatever the
      * outcome. A failed post is logged, so a wrong token or an unreachable
      * server shows up in the app's log instead of as a quiet dashboard.
      */
     private function send(): void
     {
-        $events = $this->events;
-        $this->events = [];
+        $signals = $this->signals;
+        $this->signals = [];
         $this->traceId = null;
         $url = rtrim((string) config('hootery.url'), '/').'/api/ingest';
 
@@ -362,7 +362,7 @@ class HooteryAgent
                 ->withToken((string) config('hootery.token'))
                 ->connectTimeout(config()->float('hootery.connect_timeout'))
                 ->timeout(config()->float('hootery.timeout'))
-                ->post($url, ['events' => $events]);
+                ->post($url, ['signals' => $signals]);
         } catch (Throwable $exception) {
             $this->warnAboutFailedDelivery($url, null, $exception->getMessage());
 
@@ -377,7 +377,7 @@ class HooteryAgent
         }
 
         if ((int) $response->json('rejected', 0) > 0) {
-            $this->warnOnce('hootery-agent:events-rejected', 'Hootery server rejected events', [
+            $this->warnOnce('hootery-agent:signals-rejected', 'Hootery server rejected signals', [
                 'url' => $url,
                 'rejected' => (int) $response->json('rejected'),
                 'errors' => $response->json('errors', []),
@@ -391,7 +391,7 @@ class HooteryAgent
      */
     private function warnAboutFailedDelivery(string $url, ?int $status, string $error): void
     {
-        $this->warnOnce('hootery-agent:delivery-failed', 'Hootery agent could not deliver events', [
+        $this->warnOnce('hootery-agent:delivery-failed', 'Hootery agent could not deliver signals', [
             'url' => $url,
             'status' => $status,
             'error' => $error,
