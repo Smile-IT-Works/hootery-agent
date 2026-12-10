@@ -6,6 +6,7 @@ namespace Siw\HooteryAgent;
 
 use Carbon\CarbonInterface;
 use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Foundation\Http\Kernel as HttpKernel;
 use Illuminate\Http\Client\Response as ClientResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
@@ -14,7 +15,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\View\ViewException;
-use Siw\HooteryAgent\Jobs\SendEvent;
+use Siw\HooteryAgent\Jobs\SendSignals;
 use Symfony\Component\ErrorHandler\Error\FatalError;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
@@ -23,12 +24,19 @@ use Throwable;
  * Collects this app's signals during a request and sends them to the Hootery
  * server once the response has gone out. A failed send is dropped, never
  * retried and never reported, so the agent can neither slow the app down for
- * long nor break it, nor loop on its own errors. Events the app publishes
- * travel apart from that, through the app's queue (SendEvent).
+ * long nor break it, nor loop on its own errors. The events the app
+ * dispatches are collected apart from that and travel through the app's
+ * queue (SendSignals), which retries.
  */
 class HooteryAgent
 {
     public const int MAX_BUFFERED_SIGNALS = 100;
+
+    /**
+     * How many captured events wait for a hand-over before the full buffer
+     * becomes a SendSignals job of its own.
+     */
+    public const int MAX_BUFFERED_EVENTS = 100;
 
     public const int MAX_TRACE_FRAMES = 50;
 
@@ -56,12 +64,18 @@ class HooteryAgent
     public const string PLAIN_SEGMENT_PATTERN = '/^\.?[a-z]{1,20}(?:[-_.][a-z]{1,20})*$/';
 
     /**
-     * An event name the server accepts: lowercase words and digits joined
-     * by single dots, dashes or underscores, such as user.registered.
+     * An event name the server accepts: the event's class relative to the
+     * events namespace, as ASCII class segments joined by backslashes, such
+     * as GameUpdated or Admin\TeamSaved.
      */
-    public const string EVENT_NAME_PATTERN = '/^[a-z0-9]+([._-][a-z0-9]+)*$/D';
+    public const string EVENT_NAME_PATTERN = '/^[A-Za-z_][A-Za-z0-9_]*(\\\\[A-Za-z_][A-Za-z0-9_]*)*$/D';
 
-    public const int MAX_EVENT_NAME_CHARACTERS = 64;
+    public const int MAX_EVENT_NAME_CHARACTERS = 128;
+
+    /**
+     * The events namespace of an app whose own namespace cannot be detected.
+     */
+    public const string FALLBACK_EVENT_NAMESPACE = 'App\Events';
 
     /**
      * How every signal's time is sent: UTC with microseconds.
@@ -76,10 +90,37 @@ class HooteryAgent
     private array $signals = [];
 
     /**
-     * The id shared by every signal recorded until the next send, which links
-     * a request to the exceptions that happened in it.
+     * The events captured since the last hand-over to a SendSignals job,
+     * apart from the signals above, so a flood of events cannot push a
+     * request or an exception out.
+     *
+     * @var list<array<string, mixed>>
+     */
+    private array $events = [];
+
+    /**
+     * The id shared by everything recorded during one web request, which
+     * links the request to the exceptions and events that happened in it.
      */
     private ?string $traceId = null;
+
+    /**
+     * The namespace whose classes are the app's events, once worked out.
+     */
+    private ?string $eventNamespace = null;
+
+    /**
+     * The kernel that handles this process's web requests, once there is
+     * one. A queue worker or a console command never has it.
+     */
+    private ?HttpKernel $httpKernel = null;
+
+    /**
+     * The artisan commands running now, outermost first.
+     *
+     * @var list<string>
+     */
+    private array $runningCommands = [];
 
     /**
      * When the app finished handling the current request, before the
@@ -99,48 +140,125 @@ class HooteryAgent
     }
 
     /**
-     * Publish a business fact that just happened in the app, such as
-     * user.registered. Its uuid and time are taken now; the job that sends
-     * it is pushed only once the open database transactions commit, so a
-     * rolled-back fact never counts, and never at all while the agent is
-     * not enabled. A name the server would refuse, or one that is not a
-     * string at all, is dropped with a log line.
-     * Never throws: a full queue or a missing connection loses the event,
-     * with a log line, never the app's own work.
+     * The namespace whose classes are the app's events, without its outer
+     * backslashes: the configured one, or Events under the app's own. Worked
+     * out once. An app whose namespace cannot be detected gets App\Events,
+     * with a log line. Never throws. Not part of the public API.
+     *
+     * @internal
      */
-    public function event(mixed $name): void
+    public function eventNamespace(): string
+    {
+        if ($this->eventNamespace !== null) {
+            return $this->eventNamespace;
+        }
+
+        $configured = config('hootery.events.namespace');
+
+        if (is_string($configured) && trim($configured, '\\') !== '') {
+            return $this->eventNamespace = trim($configured, '\\');
+        }
+
+        try {
+            return $this->eventNamespace = app()->getNamespace().'Events';
+        } catch (Throwable $exception) {
+            $this->warnOnceOrNever('hootery-agent:namespace-not-detected', 'Hootery agent could not detect the app namespace', [
+                'namespace' => self::FALLBACK_EVENT_NAMESPACE,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return $this->eventNamespace = self::FALLBACK_EVENT_NAMESPACE;
+        }
+    }
+
+    /**
+     * Capture an event the app dispatched, from the payload its dispatcher
+     * hands every listener. Only an object of a class in the events
+     * namespace counts, and of that object only its class name is ever
+     * read. The uuid, the time and the trace id are taken now; the event
+     * joins the buffer only once the open database transactions commit, so
+     * an event of work that rolls back never counts.
+     * Never throws: a failure loses the event, with a log line, never the
+     * app's own work. Not part of the public API.
+     *
+     * @internal
+     *
+     * @param  array<array-key, mixed>  $payload
+     */
+    public function appEventDispatched(array $payload): void
     {
         try {
-            if (! $this->isEnabled()) {
+            $event = $payload[0] ?? null;
+
+            if (! is_object($event)) {
                 return;
             }
 
-            if (! is_string($name) || strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
-                $this->warnOnce('hootery-agent:invalid-event-name', 'Hootery agent dropped an event with an invalid name', [
-                    'name' => is_string($name) ? $name : get_debug_type($name),
-                ]);
+            $name = $this->eventName($event::class);
 
+            if ($name === null || $this->isExcludedEvent($name) || $this->runsIgnoredCommand()) {
                 return;
             }
 
-            $job = (new SendEvent((string) Str::uuid7(), $name, now()->utc()->format(self::TIMESTAMP_FORMAT)))
-                ->onQueue(config('hootery.queue'))
-                ->beforeCommit();
+            $signal = [
+                'type' => 'event',
+                'trace_id' => $this->inWebRequest() ? $this->traceId() : null,
+                'occurred_at' => now()->utc()->format(self::TIMESTAMP_FORMAT),
+                'payload' => [
+                    'uuid' => (string) Str::uuid7(),
+                    'name' => $name,
+                ],
+            ];
 
-            // Deferred here, and only here: the job opts out of a queue
-            // connection's own after_commit, so a push that fails at commit
-            // time is caught below instead of thrown out of a transaction.
-            $push = function () use ($job): void {
-                try {
-                    app(Dispatcher::class)->dispatch($job);
-                } catch (Throwable $exception) {
-                    $this->warnAboutEventNotQueued($exception);
-                }
+            $buffer = function () use ($signal): void {
+                $this->bufferEvent($signal);
             };
 
-            app()->bound('db.transactions') ? app('db.transactions')->addCallback($push) : $push();
+            app()->bound('db.transactions') ? app('db.transactions')->addCallback($buffer) : $buffer();
         } catch (Throwable $exception) {
-            $this->warnAboutEventNotQueued($exception);
+            $this->warnOnceOrNever('hootery-agent:event-not-captured', 'Hootery agent could not capture an event', [
+                'error' => $exception->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Note that an artisan command starts, so the events dispatched while
+     * an ignored one runs can be told apart. Not part of the public API.
+     *
+     * @internal
+     */
+    public function commandStarting(string $command): void
+    {
+        $this->runningCommands[] = $command;
+    }
+
+    /**
+     * Note that the artisan command started last is over, and hand over the
+     * events captured during it. Not part of the public API.
+     *
+     * @internal
+     */
+    public function commandFinished(): void
+    {
+        array_pop($this->runningCommands);
+
+        $this->workFinished();
+    }
+
+    /**
+     * Hand over the events captured so far once a queued job or an artisan
+     * command is over, as nothing else would outside a web request. Inside
+     * one this does nothing: on the sync queue a job ends before the
+     * response is out, and so does the agent's own SendSignals job, so the
+     * hand-over waits for the request to end. Not part of the public API.
+     *
+     * @internal
+     */
+    public function workFinished(): void
+    {
+        if (! $this->inWebRequest()) {
+            $this->handEventsOver();
         }
     }
 
@@ -175,6 +293,17 @@ class HooteryAgent
     }
 
     /**
+     * Take the kernel that handles this process's web requests, which tells
+     * whether one is being handled. Not part of the public API.
+     *
+     * @internal
+     */
+    public function watchRequestsOf(HttpKernel $kernel): void
+    {
+        $this->httpKernel = $kernel;
+    }
+
+    /**
      * Mark the moment the app has its response, so the request's duration
      * leaves out sending it and the work that runs after it.
      */
@@ -184,8 +313,10 @@ class HooteryAgent
     }
 
     /**
-     * Record the finished request and send it with everything recorded during
-     * it. Called by the HTTP kernel after the response is sent.
+     * Record the finished request, send it with the exceptions recorded
+     * during it and hand over the events captured during it. Called by the
+     * HTTP kernel after the response is sent. The trace id ends with the
+     * request, whether or not anything was sent.
      */
     public function requestFinished(CarbonInterface $startedAt, Request $request, Response $response): void
     {
@@ -204,19 +335,23 @@ class HooteryAgent
             if ($this->signals !== []) {
                 $this->send();
             }
+
+            $this->handEventsOver();
         } catch (Throwable) {
             $this->signals = [];
+        } finally {
             $this->traceId = null;
         }
     }
 
     /**
      * The request as an ingest signal. The path is the route pattern, so all
-     * visits to one page group together; the real path goes in the payload,
-     * and the query string is never sent. A request no route matched (the
-     * fallback route included) is grouped under one fixed path instead. The
-     * real path of such a request, or of a route with a parameter that takes
-     * slashes (a catch-all), is cleaned to plain segments.
+     * visits to one page group together; the real path goes beside it as
+     * url_path, and the query string is never sent. A request no route
+     * matched (the fallback route included) is grouped under one fixed path
+     * instead. The real path of such a request, or of a route with a
+     * parameter that takes slashes (a catch-all), is cleaned to plain
+     * segments.
      *
      * @return array<string, mixed>
      */
@@ -233,11 +368,11 @@ class HooteryAgent
             'type' => 'request',
             'trace_id' => $this->traceId(),
             'occurred_at' => $startedAt->copy()->utc()->format(self::TIMESTAMP_FORMAT),
-            'method' => $request->getMethod(),
-            'path' => mb_substr($matchedRoute instanceof Route ? '/'.ltrim($matchedRoute->uri(), '/') : self::UNMATCHED_PATH, 0, self::MAX_PATH_CHARACTERS),
-            'status_code' => $response->getStatusCode(),
-            'duration_ms' => (int) round(abs($startedAt->diffInMilliseconds($handledAt))),
             'payload' => [
+                'method' => $request->getMethod(),
+                'path' => mb_substr($matchedRoute instanceof Route ? '/'.ltrim($matchedRoute->uri(), '/') : self::UNMATCHED_PATH, 0, self::MAX_PATH_CHARACTERS),
+                'status_code' => $response->getStatusCode(),
+                'duration_ms' => (int) round(abs($startedAt->diffInMilliseconds($handledAt))),
                 ...$urlPath,
                 'url_path' => mb_substr($urlPath['url_path'], 0, self::MAX_PATH_CHARACTERS),
                 'route_name' => $matchedRoute?->getName(),
@@ -334,7 +469,121 @@ class HooteryAgent
     }
 
     /**
-     * The trace id of the signals being recorded, started with the first one.
+     * Whether a web request is being handled right now, from its start
+     * until the work after its response is done: the HTTP kernel keeps the
+     * request's start time for exactly that long.
+     */
+    private function inWebRequest(): bool
+    {
+        return $this->httpKernel?->requestStartedAt() !== null;
+    }
+
+    /**
+     * The event's name: its class relative to the events namespace. Null
+     * for a class outside that namespace, and for a name the server would
+     * refuse (an anonymous class, a letter outside ASCII, too long), which
+     * is dropped with a log line.
+     */
+    private function eventName(string $class): ?string
+    {
+        $prefix = $this->eventNamespace().'\\';
+
+        if (! str_starts_with($class, $prefix)) {
+            return null;
+        }
+
+        $name = substr($class, strlen($prefix));
+
+        if (strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
+            // An anonymous class carries the file it was declared in after a NUL byte.
+            $this->warnOnce('hootery-agent:invalid-event-name', 'Hootery agent dropped an event with an invalid name', [
+                'name' => Str::before($name, "\0"),
+            ]);
+
+            return null;
+        }
+
+        return $name;
+    }
+
+    /**
+     * Whether the app's lists keep the event out: it is on the except list,
+     * or the only list names events and this is none of them.
+     */
+    private function isExcludedEvent(string $name): bool
+    {
+        $only = (array) config('hootery.events.only');
+
+        return Str::is((array) config('hootery.events.except'), $name)
+            || ($only !== [] && ! Str::is($only, $name));
+    }
+
+    /**
+     * Whether an artisan command the app keeps quiet is running.
+     */
+    private function runsIgnoredCommand(): bool
+    {
+        $ignored = (array) config('hootery.events.ignore_commands');
+
+        foreach ($this->runningCommands as $command) {
+            if (Str::is($ignored, $command)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Add a captured event to the buffer; a full buffer is handed over at
+     * once, wherever that happens, so nothing is dropped. Runs as a
+     * transaction commits, so it never throws.
+     *
+     * @param  array<string, mixed>  $signal
+     */
+    private function bufferEvent(array $signal): void
+    {
+        $this->events[] = $signal;
+
+        if (count($this->events) >= self::MAX_BUFFERED_EVENTS) {
+            $this->handEventsOver();
+        }
+    }
+
+    /**
+     * Hand the buffered events to one SendSignals job on the app's queue
+     * and forget them. The buffer is emptied first, so the job finishing
+     * (at once on the sync queue) finds nothing to hand over again.
+     * Never throws: a queue that is down or misconfigured loses the events,
+     * with a log line.
+     */
+    private function handEventsOver(): void
+    {
+        if ($this->events === []) {
+            return;
+        }
+
+        $events = $this->events;
+        $this->events = [];
+
+        try {
+            // The job opts out of a queue connection's own after_commit: the
+            // events are already committed, and a push deferred into another
+            // open transaction would fail there, out of reach of this catch.
+            app(Dispatcher::class)->dispatch(
+                (new SendSignals($events))->onQueue(config('hootery.queue'))->beforeCommit(),
+            );
+        } catch (Throwable $exception) {
+            $this->warnOnceOrNever('hootery-agent:events-not-queued', 'Hootery agent could not queue events', [
+                'events' => count($events),
+                'error' => $exception->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * The trace id of the web request being recorded, started with its
+     * first signal.
      */
     private function traceId(): string
     {
@@ -358,9 +607,9 @@ class HooteryAgent
             'type' => 'exception',
             'trace_id' => $this->traceId(),
             'occurred_at' => now()->utc()->format(self::TIMESTAMP_FORMAT),
-            'exception_class' => Str::before($exception::class, "\0"),
-            'message' => mb_substr($exception->getMessage(), 0, self::MAX_MESSAGE_CHARACTERS),
             'payload' => [
+                'exception_class' => Str::before($exception::class, "\0"),
+                'message' => mb_substr($exception->getMessage(), 0, self::MAX_MESSAGE_CHARACTERS),
                 'code' => (string) $exception->getCode(),
                 'file' => $this->relativePath($exception->getFile()),
                 'line' => $exception->getLine(),
@@ -434,7 +683,7 @@ class HooteryAgent
 
     /**
      * Post signals to the server's ingest door with this environment's
-     * token. Shared by the request path and SendEvent; not part of the
+     * token. Shared by the request path and SendSignals; not part of the
      * public API.
      *
      * @internal
@@ -492,17 +741,15 @@ class HooteryAgent
     }
 
     /**
-     * Log an event that never reached the queue, so a queue that is down or
-     * misconfigured shows up in the app's log instead of as events that
-     * never arrive. Never throws, as event() promises: when the log is down
-     * as well, the event is lost without a trace.
+     * Log a warning as warnOnce() does, where even a failing log must not
+     * reach the app: when the log is down as well, the line is lost.
+     *
+     * @param  array<string, mixed>  $context
      */
-    private function warnAboutEventNotQueued(Throwable $exception): void
+    private function warnOnceOrNever(string $key, string $message, array $context): void
     {
         try {
-            $this->warnOnce('hootery-agent:event-not-queued', 'Hootery agent could not queue an event', [
-                'error' => $exception->getMessage(),
-            ]);
+            $this->warnOnce($key, $message, $context);
         } catch (Throwable) {
             //
         }

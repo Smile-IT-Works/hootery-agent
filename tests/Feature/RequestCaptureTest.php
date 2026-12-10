@@ -44,15 +44,35 @@ it('sends one request signal after each request, with the token', function () {
     expect(sentSignals())->toHaveCount(1);
 });
 
-it('records the route pattern as the path and the real path in the payload', function () {
+it('posts a request as the envelope, with its fields in the payload', function () {
+    $this->get('/tournaments/17')->assertOk();
+
+    expect(array_keys(sentSignals()[0]))->toEqualCanonicalizing(['type', 'trace_id', 'occurred_at', 'payload'])
+        ->and(array_keys(sentSignals()[0]['payload']))->toEqualCanonicalizing([
+            'method', 'path', 'status_code', 'duration_ms', 'url_path', 'route_name', 'route_action', 'peak_memory_bytes',
+        ]);
+});
+
+it('adds the positions it would mask to the payload of a request no route matched while masking is off', function () {
+    config(['hootery.mask' => false]);
+
+    $this->get('/score/123')->assertNotFound();
+
+    expect(array_keys(sentSignals()[0]))->toEqualCanonicalizing(['type', 'trace_id', 'occurred_at', 'payload'])
+        ->and(array_keys(sentSignals()[0]['payload']))->toEqualCanonicalizing([
+            'method', 'path', 'status_code', 'duration_ms', 'url_path', 'masked_segments', 'route_name', 'route_action', 'peak_memory_bytes',
+        ]);
+});
+
+it('records the route pattern as the path and the real path beside it', function () {
     $this->get('/tournaments/17?invite=secret-token')->assertOk();
 
     expect(sentSignals()[0])
         ->type->toBe('request')
+        ->and(sentSignals()[0]['payload'])
         ->method->toBe('GET')
         ->path->toBe('/tournaments/{tournament}')
         ->status_code->toBe(200)
-        ->and(sentSignals()[0]['payload'])
         ->url_path->toBe('/tournaments/17')
         ->route_name->toBe('tournaments.show');
 });
@@ -66,10 +86,9 @@ it('never sends the query string', function () {
 it('groups the requests no route matched under one path, with their real path cleaned to plain words', function (string $path, string $expected) {
     $this->get($path)->assertNotFound();
 
-    expect(sentSignals()[0])
+    expect(sentSignals()[0]['payload'])
         ->path->toBe('(no route)')
         ->status_code->toBe(404)
-        ->and(sentSignals()[0]['payload'])
         ->url_path->toBe($expected)
         ->route_name->toBeNull()
         ->route_action->toBeNull()
@@ -98,9 +117,8 @@ it('treats a request caught by the fallback route as one no route matched', func
 
     $this->get('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')->assertNotFound();
 
-    expect(sentSignals()[0])
+    expect(sentSignals()[0]['payload'])
         ->path->toBe('(no route)')
-        ->and(sentSignals()[0]['payload'])
         ->url_path->toBe('/score/{*}/{*}')
         ->route_name->toBeNull();
 });
@@ -110,9 +128,8 @@ it('sends the raw path of a request no route matched, with the segments it would
 
     $this->get('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')->assertNotFound();
 
-    expect(sentSignals()[0])
+    expect(sentSignals()[0]['payload'])
         ->path->toBe('(no route)')
-        ->and(sentSignals()[0]['payload'])
         ->url_path->toBe('/score/123/aZ9kQ7xLmP2vR8tY4wN6bC1dF3gH5jK0sE')
         ->masked_segments->toBe([1, 2]);
 });
@@ -133,9 +150,8 @@ it('cleans the real path of a route whose parameter takes slashes, as it does fo
 
     $this->get('/app/reset/AbCdEf123secret')->assertOk();
 
-    expect(sentSignals()[0])
+    expect(sentSignals()[0]['payload'])
         ->path->toBe('/app/{any}')
-        ->and(sentSignals()[0]['payload'])
         ->url_path->toBe('/app/reset/{*}')
         ->route_name->toBe('app')
         ->and(sentSignals()[0]['payload'])->not->toHaveKey('masked_segments');
@@ -152,7 +168,7 @@ it('sends a route parameter that cannot take slashes as it is', function () {
 it('records the status code and method of any request', function () {
     $this->post('/orders')->assertCreated();
 
-    expect(sentSignals()[0])
+    expect(sentSignals()[0]['payload'])
         ->method->toBe('POST')
         ->path->toBe('/orders')
         ->status_code->toBe(201);
@@ -165,7 +181,7 @@ it('records when the request started, in UTC with microseconds, and how long it 
 
     $signal = sentSignals()[0];
     expect($signal['occurred_at'])->toBe('2026-11-26T12:00:00.123456Z')
-        ->and($signal['duration_ms'])->toBeInt()->toBeGreaterThanOrEqual(0)
+        ->and($signal['payload']['duration_ms'])->toBeInt()->toBeGreaterThanOrEqual(0)
         ->and($signal['payload']['peak_memory_bytes'])->toBeInt()->toBeGreaterThan(0);
 });
 
@@ -249,7 +265,7 @@ it('measures how long the request took', function () {
 
     $this->get('/slow')->assertOk();
 
-    expect(sentSignals()[0]['duration_ms'])->toBe(250);
+    expect(sentSignals()[0]['payload']['duration_ms'])->toBe(250);
 });
 
 it('reports the peak memory of this request, not of the whole worker', function () {
@@ -288,7 +304,7 @@ it('cuts a path longer than the server accepts', function () {
 
     $this->get('/'.str_repeat('a', 3000))->assertOk();
 
-    expect(mb_strlen(sentSignals()[0]['path']))->toBe(2048)
+    expect(mb_strlen(sentSignals()[0]['payload']['path']))->toBe(2048)
         ->and(mb_strlen(sentSignals()[0]['payload']['url_path']))->toBe(2048);
 });
 
@@ -341,7 +357,7 @@ it('skips the paths listed in the config', function () {
     $this->get('/tournaments/17')->assertOk();
 
     expect(sentSignals())->toHaveCount(1)
-        ->and(sentSignals()[0]['path'])->toBe('/tournaments/{tournament}');
+        ->and(sentSignals()[0]['payload']['path'])->toBe('/tournaments/{tournament}');
 });
 
 it('still sends an exception that happened during an ignored request', function () {
@@ -351,7 +367,8 @@ it('still sends an exception that happened during an ignored request', function 
     $this->get('/health')->assertServerError();
 
     expect(sentSignals())->toHaveCount(1)
-        ->and(sentSignals()[0])->type->toBe('exception')->message->toBe('Health check broke');
+        ->and(sentSignals()[0]['type'])->toBe('exception')
+        ->and(sentSignals()[0]['payload']['message'])->toBe('Health check broke');
 });
 
 it('masks only the secret parameter, wherever its value appears elsewhere in the path', function (string $route, string $path, string $expected) {
@@ -378,7 +395,7 @@ it('leaves the work done after the response out of the duration', function () {
 
     $this->get('/slow')->assertOk();
 
-    expect(sentSignals()[0]['duration_ms'])->toBe(250);
+    expect(sentSignals()[0]['payload']['duration_ms'])->toBe(250);
 });
 
 it('never follows a redirect, so the token goes to the configured server only', function () {

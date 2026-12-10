@@ -8,9 +8,7 @@ use Illuminate\Support\Facades\Facade;
 use Siw\HooteryAgent\HooteryAgent;
 
 /**
- * The agent's public API.
- *
- * @method static void event(string $name)
+ * Reaches the agent bound in the container.
  *
  * @see HooteryAgent
  */

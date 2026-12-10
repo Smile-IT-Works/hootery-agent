@@ -11,15 +11,17 @@ use Siw\HooteryAgent\HooteryAgent;
 use Throwable;
 
 /**
- * Posts one event the app published to the server, off the request. A send
- * that may pass later (unreachable server, timeout, 429, 5xx) is released
- * back to the queue with a growing delay; any other answer ends the job, as
- * a retry would get the same one. The job never throws: a thrown exception
- * would be reported by the worker on every attempt, and on the sync queue it
- * would reach the code that published the event. After the last attempt
- * the event is dropped with a log line, never a failed job.
+ * Posts a list of signals to the server in one request, off the request
+ * they were captured in: the events the agent hands over. A send that may
+ * pass later (unreachable server, timeout, 429, 5xx) is released back to
+ * the queue with a growing delay; any other answer ends the job, as a retry
+ * would get the same one. The server counts an event's uuid once, so a
+ * retry never doubles it. The job never throws: a thrown exception would be
+ * reported by the worker on every attempt, and on the sync queue it would
+ * reach the code the events were captured in. After the last attempt the
+ * signals are dropped with a log line, never a failed job.
  */
-class SendEvent implements ShouldQueue
+class SendSignals implements ShouldQueue
 {
     use Queueable;
 
@@ -32,11 +34,10 @@ class SendEvent implements ShouldQueue
      */
     public array $backoff = [10, 60, 300, 900];
 
-    public function __construct(
-        public readonly string $uuid,
-        public readonly string $name,
-        public readonly string $occurredAt,
-    ) {}
+    /**
+     * @param  list<array<string, mixed>>  $signals
+     */
+    public function __construct(public readonly array $signals) {}
 
     public function handle(HooteryAgent $agent): void
     {
@@ -47,12 +48,7 @@ class SendEvent implements ShouldQueue
         $timeout = config()->float('hootery.event_timeout');
 
         try {
-            $response = $agent->postSignals([[
-                'type' => 'event',
-                'uuid' => $this->uuid,
-                'name' => $this->name,
-                'occurred_at' => $this->occurredAt,
-            ]], $timeout, $timeout);
+            $response = $agent->postSignals($this->signals, $timeout, $timeout);
         } catch (Throwable $exception) {
             $this->retryOrDrop($agent, null, $exception->getMessage());
 
@@ -70,7 +66,7 @@ class SendEvent implements ShouldQueue
 
     /**
      * Release the job for another attempt, or, after the last one, log the
-     * lost event and let the job end. Without a queue job (the handler called
+     * lost signals and let the job end. Without a queue job (the handler called
      * directly) and on the sync queue, which runs a job once and ignores a
      * release, nothing could run it again, so the first attempt is the last.
      */

@@ -56,7 +56,16 @@ it('sends an exception that ends a request together with that request', function
 
     expect(postedSignals())->toHaveCount(2)
         ->and(collect(postedSignals())->pluck('type')->sort()->values()->all())->toBe(['exception', 'request'])
-        ->and(collect(postedSignals())->firstWhere('type', 'request')['status_code'])->toBe(500);
+        ->and(collect(postedSignals())->firstWhere('type', 'request')['payload']['status_code'])->toBe(500);
+});
+
+it('posts an exception as the envelope, with its fields in the payload', function () {
+    $this->get('/boom');
+
+    expect(array_keys(postedExceptions()[0]))->toEqualCanonicalizing(['type', 'trace_id', 'occurred_at', 'payload'])
+        ->and(array_keys(postedExceptions()[0]['payload']))->toEqualCanonicalizing([
+            'exception_class', 'message', 'code', 'file', 'line', 'trace', 'php_version', 'laravel_version',
+        ]);
 });
 
 it('records the class, message, code and the app-relative place it was thrown', function () {
@@ -65,11 +74,10 @@ it('records the class, message, code and the app-relative place it was thrown', 
     $this->get('/boom');
 
     $exception = postedExceptions()[0];
-    expect($exception)
+    expect($exception['occurred_at'])->toBe('2026-11-26T12:00:00.500000Z')
+        ->and($exception['payload'])
         ->exception_class->toBe(RuntimeException::class)
         ->message->toBe('Deadlock found')
-        ->occurred_at->toBe('2026-11-26T12:00:00.500000Z')
-        ->and($exception['payload'])
         ->code->toBe('1213')
         ->file->toEndWith('tests/Feature/ExceptionCaptureTest.php')
         ->line->toBeInt()
@@ -107,15 +115,15 @@ it('cuts a message longer than the server accepts', function () {
 
     $this->get('/long');
 
-    expect(mb_strlen(postedExceptions()[0]['message']))->toBe(65_535);
+    expect(mb_strlen(postedExceptions()[0]['payload']['message']))->toBe(65_535);
 });
 
 it('sends an exception reported by hand during a successful request', function () {
     $this->get('/reported')->assertOk();
 
     expect(postedExceptions())->toHaveCount(1)
-        ->and(postedExceptions()[0]['exception_class'])->toBe(LogicException::class)
-        ->and(collect(postedSignals())->firstWhere('type', 'request')['status_code'])->toBe(200);
+        ->and(postedExceptions()[0]['payload']['exception_class'])->toBe(LogicException::class)
+        ->and(collect(postedSignals())->firstWhere('type', 'request')['payload']['status_code'])->toBe(200);
 });
 
 it('skips exceptions the app does not report', function () {
@@ -131,7 +139,7 @@ it('records the real cause of an exception thrown while rendering a view', funct
 
     $this->get('/view-boom');
 
-    expect(postedExceptions()[0])
+    expect(postedExceptions()[0]['payload'])
         ->exception_class->toBe(DomainException::class)
         ->message->toBe('The real cause');
 });
@@ -145,8 +153,8 @@ it('holds at most 100 exceptions between sends and drops the oldest', function (
     $this->get('/reported');
 
     expect(postedExceptions())->toHaveCount(100)
-        ->and(postedExceptions()[0]['message'])->toBe('Exception 52')
-        ->and(postedExceptions()[99]['message'])->toBe('Handled on the side');
+        ->and(postedExceptions()[0]['payload']['message'])->toBe('Exception 52')
+        ->and(postedExceptions()[99]['payload']['message'])->toBe('Handled on the side');
 });
 
 it('records nothing while the agent is not enabled', function () {
@@ -214,7 +222,7 @@ it('names an anonymous exception class without the file it was declared in', fun
 
     $this->get('/anonymous');
 
-    expect(postedExceptions()[0]['exception_class'])->toBe('RuntimeException@anonymous');
+    expect(postedExceptions()[0]['payload']['exception_class'])->toBe('RuntimeException@anonymous');
 });
 
 it('records nothing in a console process, which has no request to send with', function () {
@@ -225,7 +233,7 @@ it('records nothing in a console process, which has no request to send with', fu
     $this->get('/reported');
 
     expect(postedExceptions())->toHaveCount(1)
-        ->and(postedExceptions()[0]['message'])->toBe('Handled on the side');
+        ->and(postedExceptions()[0]['payload']['message'])->toBe('Handled on the side');
 });
 
 it('sends a fatal error at once, as the request it ends never finishes', function () {
@@ -234,7 +242,7 @@ it('sends a fatal error at once, as the request it ends never finishes', functio
     app(ExceptionHandler::class)->report($fatal);
 
     expect(postedExceptions())->toHaveCount(1)
-        ->and(postedExceptions()[0]['exception_class'])->toBe(FatalError::class);
+        ->and(postedExceptions()[0]['payload']['exception_class'])->toBe(FatalError::class);
 });
 
 it('keeps the server layout out of the trace of an anonymous class', function () {

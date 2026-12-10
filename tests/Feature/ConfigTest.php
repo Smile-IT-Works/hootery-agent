@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
 use Siw\HooteryAgent\HooteryAgent;
 use Siw\HooteryAgent\HooteryAgentServiceProvider;
@@ -17,7 +18,36 @@ it('merges the agent config under the hootery key with safe defaults', function 
         'mask' => true,
         'queue' => null,
         'event_timeout' => 3.0,
+        'events' => [
+            'namespace' => null,
+            'only' => [],
+            'except' => [],
+            'ignore_commands' => [],
+        ],
     ]);
+});
+
+it('takes the events namespace from the config, without its outer backslashes', function () {
+    config(['hootery.events.namespace' => '\\Domain\\Events\\']);
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('Domain\Events');
+});
+
+it('takes the Events namespace under the app\'s own when none is set', function () {
+    app()->setBasePath(dirname(__DIR__, 2));
+    app()->useAppPath(dirname(__DIR__, 2).'/src');
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('Siw\HooteryAgent\Events');
+});
+
+it('falls back to App\Events when the app\'s namespace cannot be detected, and logs it', function () {
+    Log::spy();
+    app()->useAppPath(sys_get_temp_dir());
+    expect(fn () => app()->getNamespace())->toThrow(RuntimeException::class);
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('App\Events');
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not detect the app namespace'
+        && $context === ['namespace' => 'App\Events', 'error' => 'Unable to detect application namespace.']);
 });
 
 it('publishes the config file as config/hootery.php', function (string $tag) {

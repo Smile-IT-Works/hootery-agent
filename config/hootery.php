@@ -57,15 +57,33 @@ return [
     'mask' => env('HOOTERY_MASK') !== false && preg_match('/^(0|off|no)$/i', (string) env('HOOTERY_MASK')) !== 1,
 
     /*
-    | Events published with Hootery::event() travel through the app's queue,
-    | on its default connection and, unless one is named here, its default
-    | queue. The send runs off-request, so it gets its own, longer budget in
-    | seconds, both to reach the server and for the whole post. An empty or
-    | zero value keeps the default.
+    | The app's events travel through the app's queue, on its default
+    | connection and, unless one is named here, its default queue. The send
+    | runs off-request, so it gets its own, longer budget in seconds, both
+    | to reach the server and for the whole post. An empty or zero value
+    | keeps the default.
     */
 
     'queue' => env('HOOTERY_QUEUE'),
 
     'event_timeout' => (float) env('HOOTERY_EVENT_TIMEOUT') ?: 3.0,
+
+    /*
+    | Every event class in the app's events namespace is captured when the
+    | app dispatches it, by its class name relative to that namespace
+    | (GameUpdated, Admin\TeamSaved) and never with what the event holds.
+    | Without a namespace here it is Events under the app's own (App\Events).
+    | The lists hold such names as patterns for Str::is() (Admin\*): once
+    | `only` names any, just those are sent; `except` is never sent and wins
+    | over `only`. Events dispatched while an artisan command listed in
+    | `ignore_commands` runs (db:seed, migrate:*) are not captured.
+    */
+
+    'events' => [
+        'namespace' => null,
+        'only' => [],
+        'except' => [],
+        'ignore_commands' => [],
+    ],
 
 ];

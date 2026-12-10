@@ -2,11 +2,11 @@
     <h1>Hootery Agent</h1>
 </div>
 
-Captures requests and exceptions and sends them to a Hootery cloud, along with the business events the app publishes.
+Captures an app's requests, its exceptions and the events it dispatches, and sends them to a Hootery cloud.
 
 ## Installation
 
-This version needs a Hootery server that takes the `signals` batch key and event signals.
+This version needs a Hootery server that takes the signal envelope: every item of the `signals` batch is `{type, trace_id, occurred_at, payload}`, with the signal's own fields inside `payload`, and `event` is one of the types.
 
 The package is not on Packagist, so Composer fetches it from its GitHub repository. Add the repository to the app's `composer.json`:
 
@@ -55,8 +55,8 @@ HOOTERY_TOKEN=1|xxxxxxxx
 | `HOOTERY_TOKEN` | none | The token issued for this project and environment. |
 | `HOOTERY_CONNECT_TIMEOUT` | `0.2` | Seconds to reach the server before the post is given up. |
 | `HOOTERY_TIMEOUT` | `0.5` | Seconds the whole post may take before it is given up. |
-| `HOOTERY_QUEUE` | none | The queue that published events travel on; none means the app's default queue. |
-| `HOOTERY_EVENT_TIMEOUT` | `3` | Seconds a published event's post may take, both to reach the server and in all. |
+| `HOOTERY_QUEUE` | none | The queue that captured events travel on; none means the app's default queue. |
+| `HOOTERY_EVENT_TIMEOUT` | `3` | Seconds a post of captured events may take, both to reach the server and in all. |
 | `HOOTERY_MASK` | `true` | Cleans the real path of a request no route matched, or of a catch-all route (see below). `false`, `0`, `off` or `no` sends it raw with the positions it would mask, to check the rule; **local testing only**, since it sends real secrets. |
 
 The agent stays silent until it has both a URL and a token, so installing the package alone never affects the app.
@@ -81,7 +81,7 @@ Once deployed, any post that does not arrive (refused, unreachable, or failing f
 
 ### Testing your app
 
-Laravel runs the request lifecycle in feature tests too, so with `HOOTERY_URL` and `HOOTERY_TOKEN` in the `.env` every test request would post to the server. Switch the agent off in the app's `phpunit.xml`, next to the Pulse and Nightwatch switches:
+Laravel runs the request lifecycle in feature tests too, so with `HOOTERY_URL` and `HOOTERY_TOKEN` in the `.env` every test request would post to the server, and every event a test dispatches would be captured. Switch the agent off in the app's `phpunit.xml`, next to the Pulse and Nightwatch switches:
 
 ```xml
 <env name="HOOTERY_ENABLED" value="false"/>
@@ -89,15 +89,19 @@ Laravel runs the request lifecycle in feature tests too, so with `HOOTERY_URL` a
 
 ## What the agent captures
 
-Nothing needs calling: once configured, the agent hooks into Laravel's HTTP kernel and exception handler.
+Nothing needs calling: once configured, the agent hooks into Laravel's HTTP kernel and exception handler, and listens for the app's own events.
 
-**Requests.** After every response is sent, one `request` signal: method, the route pattern as `path` (`/tournaments/{tournament}`, so all visits to one page group together), status code, duration (until the app has its response, so the work after it is left out) and start time (UTC, microseconds). The payload adds the real path (`/tournaments/17`), the route name and action, and the request's peak memory. The query string is never sent, and the value of a route parameter whose name looks secret (`token`, `signature`, `secret`, `hash`, `password`, `key`) is replaced by its name, so a password-reset link arrives as `/reset-password/{token}`. Paths are cut at 2048 characters.
+Every signal is one envelope: its `type`, a `trace_id`, the time it happened as `occurred_at` (UTC, microseconds) and a `payload` with the fields of its type.
+
+**Requests.** After every response is sent, one `request` signal, timed at the request's start. Its payload: method, the route pattern as `path` (`/tournaments/{tournament}`, so all visits to one page group together), status code, duration (until the app has its response, so the work after it is left out), the real path as `url_path` (`/tournaments/17`), the route name and action, and the request's peak memory. The query string is never sent, and the value of a route parameter whose name looks secret (`token`, `signature`, `secret`, `hash`, `password`, `key`) is replaced by its name, so a password-reset link arrives as `/reset-password/{token}`. Paths are cut at 2048 characters.
 
 A request no route matched (a 404 or 405, or one caught by a fallback route) has no pattern to tell its secrets apart, so all of them share the path `(no route)` and their real path keeps only plain segments: an optional leading dot, then words of at most 20 lowercase letters joined by `-`, `_` or `.`. Every other segment is sent as `{*}`, so `/wp-login.php` and `/.env` arrive as they are, while `/score/123/aZ9kQ…` arrives as `/score/{*}/{*}`. A route with a parameter that takes slashes (a catch-all such as `->where('any', '.*')`) keeps its own path, but its real path is cleaned the same way. With `HOOTERY_MASK=false` the raw path goes out instead, with `masked_segments` listing the positions the rule would mask (so do `0`, `off` and `no`); any other value, an empty one included, keeps masking on.
 
-**Exceptions.** Every exception the app reports, as an `exception` signal: class, message (up to 65 535 characters), code, file and line, the PHP and Laravel versions, and a trace of up to 50 frames naming places and calls only, never argument values. Paths are relative to the app. An exception thrown while rendering a view is unwrapped to its real cause. A fatal error (out of memory, a time limit) is sent at once, since the request it ends never finishes.
+**Exceptions.** Every exception the app reports, as an `exception` signal. Its payload: class, message (up to 65 535 characters), code, file and line, the PHP and Laravel versions, and a trace of up to 50 frames naming places and calls only, never argument values. Paths are relative to the app. An exception thrown while rendering a view is unwrapped to its real cause. A fatal error (out of memory, a time limit) is sent at once, since the request it ends never finishes.
 
-A request and the exceptions reported during it share one `trace_id` and travel to the server in the same post.
+**Events.** Every event class of the app that the app dispatches, as an `event` signal. Its payload: a uuid and the event's name, nothing else. See [Events](#events).
+
+A request and the exceptions reported during it share one `trace_id` and travel to the server in the same post. The events dispatched during it carry the same `trace_id` and travel apart, through the app's queue.
 
 ### Limits
 
@@ -106,29 +110,60 @@ A request and the exceptions reported during it share one `trace_id` and travel 
 - **Exception messages are sent as they are.** A database error's message contains its SQL with the bound values, which can include personal data. It goes only to your own Hootery server, but keep it in mind.
 - **Livewire interactions all post to one URL**, so they group as a single route for now.
 - **A request that never finishes normally** (a terminate middleware that throws, or under Octane an exception reported between requests) can leave signals behind that ride along with the next request's post.
+- **A job attempt that throws and is retried** hands its events over with the next job that finishes, or when the worker's command ends.
+- **A command that never ends** (a daemon of the app's own) hands its events over only each time 100 of them wait.
 
-## Publishing events
+## Events
 
-Besides what it captures on its own, the agent sends the business facts the app chooses to publish, such as a registration or a new post. Publish one where the fact happens, best in a model observer or a domain listener, so every path that creates it counts:
+The agent captures the app's own events with no code in the app. An event is a class in the app's events namespace, as `php artisan make:event` creates it. Every time the app dispatches one, the agent sends an `event` signal: the event's name, a uuid and the time.
+
+**An event carries its name only, never the event's properties, so no personal data leaves the app with it.** The agent reads nothing of the event object but its class name: the model, the email address or whatever else the event holds stays in the app.
+
+- **The name is the class, relative to the events namespace**: `App\Events\GameUpdated` is `GameUpdated`, `App\Events\Admin\TeamSaved` is `Admin\TeamSaved`.
+- **A renamed or moved class is a new event.** Hootery does not match old names to new ones.
+- **Everything is captured until excluded**, wherever it is dispatched: web requests, queued jobs, the scheduler, artisan commands and seeders.
+- **An app listener that returns `false` hides the event.** Laravel then stops calling the listeners that follow, and the agent's runs after the app's own listeners for the class.
+- An event dispatched inside a database transaction counts once the transaction commits. One that rolls back is never sent.
+- Only an object of a class in the namespace counts: a class elsewhere and a string event (`event('order.paid')`) are not captured. An anonymous class, a name with letters outside ASCII and a name longer than 128 characters are dropped with a warning in the app's log (`Hootery agent dropped an event with an invalid name`, at most once every ten minutes).
+
+### Choosing what is captured
+
+The lists live in the published `config/hootery.php`:
 
 ```php
-use Siw\HooteryAgent\Facades\Hootery;
-
-Hootery::event('user.registered');
+'events' => [
+    'namespace' => null,
+    'only' => [],
+    'except' => ['Admin\*'],
+    'ignore_commands' => ['db:seed'],
+],
 ```
 
-**An event carries zero personal data: name the domain fact, never a person.** `user.registered` is right; a name with a user's id, email or name in it is not. The event is only its name and the moment of the call; the server drops anything else.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `namespace` | none | The namespace whose classes are events. None means `Events` under the app's own namespace (`App\Events`), which Laravel reads from the app's `composer.json` as the app boots; naming it here skips that read. An app whose namespace cannot be detected gets `App\Events`, with a warning in its log. |
+| `only` | empty | Once it names any event, only those are sent. Empty means all. |
+| `except` | empty | These events are never sent. Wins over `only`. |
+| `ignore_commands` | empty | Events dispatched while one of these artisan commands runs are not captured. The command is the one that was run: a seeder started by `migrate:fresh --seed` runs under `migrate:fresh`. |
 
-A name is lowercase letters and digits in words joined by single `.`, `-` or `_`, at most 64 characters. A name the server would refuse is dropped in the app with a warning in its log (`Hootery agent dropped an event with an invalid name`, at most once every ten minutes) and never sent.
+`only` and `except` hold event names relative to the namespace and `ignore_commands` holds command names, all as patterns for `Str::is()`, so `Admin\*` and `migrate:*` work.
 
-The event gets its uuid and time when `Hootery::event()` is called, and travels through the app's queue as the job `Siw\HooteryAgent\Jobs\SendEvent`, so the app needs a queue worker running. The job is pushed only once the open database transactions commit, so a registration that rolls back never counts. It works the same from a web request, a queued job, a console command or a webhook handler.
+### How events travel
 
-- A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min. After the last one the event is dropped with the usual `Hootery agent could not deliver signals` log line, never as a failed job.
-- Any other answer is not retried. A reply that is not the ingest answer (a refused token, a validation error, a wrong host) is logged as `Hootery agent could not deliver signals`; an ingest answer that rejected the event is logged as `Hootery server rejected signals`, with the server's reasons. Each line appears at most once every ten minutes.
-- `Hootery::event()` never throws into the app: a queue that is down or misconfigured loses the event, never the app's own work, and is logged as `Hootery agent could not queue an event` (at most once every ten minutes). Nothing is published while the agent is switched off.
-- **On the `sync` queue connection the send runs inline**, so the call blocks for up to `HOOTERY_EVENT_TIMEOUT` and a failed send is not retried.
+Captured events wait in a buffer of their own, so a flood of them cannot push out a request or an exception. The buffer is handed to the app's queue as one job, `Siw\HooteryAgent\Jobs\SendSignals`, which posts all of it in one request, so the app needs a queue worker running. The hand-over happens:
 
-Events need a Hootery server that accepts them on its ingest (the `event` signal type).
+- in a web request, once the response is sent;
+- outside a web request, after each queued job, processed or failed, and after each artisan command;
+- anywhere, as soon as 100 events wait: the full buffer becomes one job and nothing is dropped.
+
+An event in a web request carries that request's `trace_id`; outside a web request it has none.
+
+- A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min. The server counts an event's uuid once, so a retry never doubles it. After the last attempt the events are dropped with the usual `Hootery agent could not deliver signals` log line, never as a failed job.
+- Any other answer is not retried. A reply that is not the ingest answer (a refused token, a validation error, a wrong host) is logged as `Hootery agent could not deliver signals`; an ingest answer that rejected events is logged as `Hootery server rejected signals`, with the server's reasons. Each line appears at most once every ten minutes.
+- The agent never throws into the app. A queue that is down or misconfigured loses the events, never the app's own work, and is logged as `Hootery agent could not queue events`; a failure while capturing is logged as `Hootery agent could not capture an event`. Each line appears at most once every ten minutes. Nothing is captured while the agent is not enabled as the app boots.
+- **On the `sync` queue connection the send runs inline** at the hand-over, so that moment blocks for up to `HOOTERY_EVENT_TIMEOUT` and a failed send is not retried. In a web request that is after the response, except when 100 events fill the buffer before it.
+
+Events need a Hootery server that takes the signal envelope and the `event` type on its ingest.
 
 ## Changelog
 

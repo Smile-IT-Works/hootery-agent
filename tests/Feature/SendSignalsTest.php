@@ -5,20 +5,42 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use Siw\HooteryAgent\Jobs\SendEvent;
+use Siw\HooteryAgent\Jobs\SendSignals;
 
 beforeEach(function () {
     config(['hootery.url' => 'https://hootery.example.com', 'hootery.token' => '1|secret']);
 });
 
 /**
+ * Two event signals as the agent buffers them.
+ *
+ * @return list<array<string, mixed>>
+ */
+function eventSignals(): array
+{
+    return [
+        [
+            'type' => 'event',
+            'trace_id' => '019b0a52-7c1e-7000-8000-00000000000a',
+            'occurred_at' => '2026-12-10T12:00:00.123456Z',
+            'payload' => ['uuid' => '019b0a52-7c1e-7000-8000-000000000000', 'name' => 'GameUpdated'],
+        ],
+        [
+            'type' => 'event',
+            'trace_id' => null,
+            'occurred_at' => '2026-12-10T12:00:01.000000Z',
+            'payload' => ['uuid' => '019b0a52-7c1e-7000-8000-000000000001', 'name' => 'Admin\TeamSaved'],
+        ],
+    ];
+}
+
+/**
  * The job as a worker runs it on the given attempt, with its queue
  * interactions (release, fail, delete) recorded instead of performed.
  */
-function sendEventOnAttempt(int $attempt = 1): SendEvent
+function sendSignalsOnAttempt(int $attempt = 1): SendSignals
 {
-    $job = (new SendEvent('019b0a52-7c1e-7000-8000-000000000000', 'user.registered', '2026-12-10T12:00:00.123456Z'))
-        ->withFakeQueueInteractions();
+    $job = (new SendSignals(eventSignals()))->withFakeQueueInteractions();
     $job->job->attempts = $attempt;
 
     app()->call($job->handle(...));
@@ -27,28 +49,24 @@ function sendEventOnAttempt(int $attempt = 1): SendEvent
 }
 
 it('retries five times at most, backing off from ten seconds to fifteen minutes', function () {
-    $job = new SendEvent('019b0a52-7c1e-7000-8000-000000000000', 'user.registered', '2026-12-10T12:00:00.123456Z');
+    $job = new SendSignals(eventSignals());
 
     expect($job->tries)->toBe(5)
         ->and($job->backoff)->toBe([10, 60, 300, 900]);
 });
 
-it('posts the event to the ingest door with the token and is done', function () {
+it('posts its whole list to the ingest door in one request, with the token, and is done', function () {
     Log::spy();
-    Http::fake(['*' => Http::response(['accepted' => 1, 'rejected' => 0], 202)]);
+    Http::fake(['*' => Http::response(['accepted' => 2, 'rejected' => 0], 202)]);
 
-    $job = sendEventOnAttempt();
+    $job = sendSignalsOnAttempt();
 
+    Http::assertSentCount(1);
     Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
         && $request->url() === 'https://hootery.example.com/api/ingest'
         && $request->hasHeader('Authorization', 'Bearer 1|secret')
         && $request->hasHeader('Accept', 'application/json')
-        && $request->data() === ['signals' => [[
-            'type' => 'event',
-            'uuid' => '019b0a52-7c1e-7000-8000-000000000000',
-            'name' => 'user.registered',
-            'occurred_at' => '2026-12-10T12:00:00.123456Z',
-        ]]]);
+        && $request->data() === ['signals' => eventSignals()]);
     $job->assertNotReleased()->assertNotFailed();
     Log::shouldNotHaveReceived('warning');
 });
@@ -57,7 +75,7 @@ it('retries a send that may pass later, after the backoff of its attempt', funct
     Log::spy();
     Http::fake(['*' => $reply]);
 
-    sendEventOnAttempt($attempt)->assertReleased($delay)->assertNotFailed();
+    sendSignalsOnAttempt($attempt)->assertReleased($delay)->assertNotFailed();
 
     Log::shouldNotHaveReceived('warning');
 })->with([
@@ -72,11 +90,11 @@ it('retries a send that may pass later, after the backoff of its attempt', funct
     'the fourth attempt' => [4, 900],
 ]);
 
-it('drops the event quietly after the last attempt, with a log line instead of a failed job', function () {
+it('drops the signals quietly after the last attempt, with a log line instead of a failed job', function () {
     Log::spy();
     Http::fake(['*' => Http::response('Nope', 500)]);
 
-    sendEventOnAttempt(5)->assertNotReleased()->assertNotFailed();
+    sendSignalsOnAttempt(5)->assertNotReleased()->assertNotFailed();
 
     Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === 500);
@@ -86,7 +104,7 @@ it('logs the drop of a send that fails when it runs without a queue job, since n
     Log::spy();
     Http::fake(['*' => $reply]);
 
-    $job = new SendEvent('019b0a52-7c1e-7000-8000-000000000000', 'user.registered', '2026-12-10T12:00:00.123456Z');
+    $job = new SendSignals(eventSignals());
     app()->call($job->handle(...));
 
     Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not deliver signals');
@@ -99,17 +117,17 @@ it('never retries a send the server refused, and logs it', function (int $status
     Log::spy();
     Http::fake(['*' => Http::response(['message' => 'No.'], $status)]);
 
-    sendEventOnAttempt()->assertNotReleased()->assertNotFailed();
+    sendSignalsOnAttempt()->assertNotReleased()->assertNotFailed();
 
     Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === $status);
 })->with([401, 422]);
 
-it('never retries an event the server rejected, and logs its reasons', function () {
+it('never retries signals the server rejected, and logs its reasons', function () {
     Log::spy();
-    Http::fake(['*' => Http::response(['accepted' => 0, 'rejected' => 1, 'errors' => ['0.name' => ['Invalid.']]], 202)]);
+    Http::fake(['*' => Http::response(['accepted' => 1, 'rejected' => 1, 'errors' => ['1' => ['payload.name' => ['Invalid.']]]], 202)]);
 
-    sendEventOnAttempt()->assertNotReleased()->assertNotFailed();
+    sendSignalsOnAttempt()->assertNotReleased()->assertNotFailed();
 
     Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery server rejected signals'
         && $context['rejected'] === 1);
@@ -119,7 +137,7 @@ it('sends nothing once the agent was switched off before the job ran', function 
     Http::fake();
     config(['hootery.enabled' => false]);
 
-    sendEventOnAttempt()->assertNotReleased()->assertNotFailed();
+    sendSignalsOnAttempt()->assertNotReleased()->assertNotFailed();
 
     Http::assertNothingSent();
 });
@@ -130,10 +148,10 @@ it('waits for the server as long as the event timeout allows, not the request bu
     Http::fake(function (Request $request, array $sent) use (&$options) {
         $options = $sent;
 
-        return Http::response(['accepted' => 1, 'rejected' => 0], 202);
+        return Http::response(['accepted' => 2, 'rejected' => 0], 202);
     });
 
-    sendEventOnAttempt();
+    sendSignalsOnAttempt();
 
     expect($options['timeout'])->toBe(2.5)
         ->and($options['connect_timeout'])->toBe(2.5);
