@@ -2,7 +2,7 @@
     <h1>Hootery Agent</h1>
 </div>
 
-Captures requests and exceptions and sends them to a Hootery cloud.
+Captures requests and exceptions and sends them to a Hootery cloud, along with the business events the app publishes.
 
 ## Installation
 
@@ -53,6 +53,8 @@ HOOTERY_TOKEN=1|xxxxxxxx
 | `HOOTERY_TOKEN` | none | The token issued for this project and environment. |
 | `HOOTERY_CONNECT_TIMEOUT` | `0.2` | Seconds to reach the server before the post is given up. |
 | `HOOTERY_TIMEOUT` | `0.5` | Seconds the whole post may take before it is given up. |
+| `HOOTERY_QUEUE` | none | The queue that published events travel on; none means the app's default queue. |
+| `HOOTERY_EVENT_TIMEOUT` | `3` | Seconds a published event's post may take, both to reach the server and in all. |
 | `HOOTERY_MASK` | `true` | Cleans the real path of a request no route matched, or of a catch-all route (see below). `false`, `0`, `off` or `no` sends it raw with the positions it would mask, to check the rule; **local testing only**, since it sends real secrets. |
 
 The agent stays silent until it has both a URL and a token, so installing the package alone never affects the app.
@@ -102,6 +104,29 @@ A request and the exceptions reported during it share one `trace_id` and travel 
 - **Exception messages are sent as they are.** A database error's message contains its SQL with the bound values, which can include personal data. It goes only to your own Hootery server, but keep it in mind.
 - **Livewire interactions all post to one URL**, so they group as a single route for now.
 - **A request that never finishes normally** (a terminate middleware that throws, or under Octane an exception reported between requests) can leave signals behind that ride along with the next request's post.
+
+## Publishing events
+
+Besides what it captures on its own, the agent sends the business facts the app chooses to publish, such as a registration or a new post. Publish one where the fact happens, best in a model observer or a domain listener, so every path that creates it counts:
+
+```php
+use Siw\HooteryAgent\Facades\Hootery;
+
+Hootery::event('user.registered');
+```
+
+**An event carries zero personal data: name the domain fact, never a person.** `user.registered` is right; a name with a user's id, email or name in it is not. The event is only its name and the moment of the call; the server drops anything else.
+
+A name is lowercase letters and digits in words joined by single `.`, `-` or `_`, at most 64 characters. A name the server would refuse is dropped in the app with a warning in its log (`Hootery agent dropped an event with an invalid name`, at most once every ten minutes) and never sent.
+
+The event gets its uuid and time when `Hootery::event()` is called, and travels through the app's queue as the job `Siw\HooteryAgent\Jobs\SendEvent`, so the app needs a queue worker running. The job is pushed only once the open database transactions commit, so a registration that rolls back never counts. It works the same from a web request, a queued job, a console command or a webhook handler.
+
+- A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min. After the last one the event is dropped with the usual `Hootery agent could not deliver signals` log line, never as a failed job.
+- A refused token, a refused event or any other answer is not retried; it is logged the same way.
+- `Hootery::event()` never throws into the app: a queue that is down or misconfigured loses the event, never the app's own work. Nothing is published while the agent is switched off.
+- **On the `sync` queue connection the send runs inline**, so the call blocks for up to `HOOTERY_EVENT_TIMEOUT` and a failed send is not retried.
+
+Events need a Hootery server that accepts them on its ingest (the `event` item type).
 
 ## Changelog
 
