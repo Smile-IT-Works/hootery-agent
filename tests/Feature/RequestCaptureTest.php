@@ -217,7 +217,7 @@ it('logs a refused send with its status, so a wrong token shows up in the app lo
 
     $this->get('/tournaments/17')->assertOk();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === 401
         && $context['url'] === 'https://hootery.example.com/api/ingest');
 });
@@ -228,7 +228,7 @@ it('logs a server it cannot reach', function () {
 
     $this->get('/tournaments/17')->assertOk();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === null
         && $context['error'] !== '');
 });
@@ -239,11 +239,11 @@ it('logs a failing send at most once every ten minutes', function () {
 
     $this->get('/tournaments/17');
     $this->get('/tournaments/18');
-    Log::shouldHaveReceived('warning')->once();
+    Log::shouldHaveReceived('error')->once();
 
     $this->travel(601)->seconds();
     $this->get('/tournaments/19');
-    Log::shouldHaveReceived('warning')->twice();
+    Log::shouldHaveReceived('error')->twice();
 });
 
 it('logs nothing when the send succeeds', function () {
@@ -252,6 +252,7 @@ it('logs nothing when the send succeeds', function () {
     $this->get('/tournaments/17')->assertOk();
 
     Log::shouldNotHaveReceived('warning');
+    Log::shouldNotHaveReceived('error');
 });
 
 it('measures how long the request took', function () {
@@ -314,7 +315,7 @@ it('logs a send that fails for any other reason', function () {
 
     $this->get('/tournaments/17')->assertOk();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['error'] === 'A host middleware broke');
 });
 
@@ -334,7 +335,7 @@ it('logs signals the server rejected, with its reasons, so a drifted clock shows
 
     $this->get('/tournaments/17')->assertOk();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery server rejected signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery server rejected signals'
         && $context['rejected'] === 1
         && isset($context['errors']['0']['occurred_at']));
 });
@@ -407,7 +408,7 @@ it('never follows a redirect, so the token goes to the configured server only', 
     $this->get('/tournaments/17')->assertOk();
 
     expect(Http::recorded())->toHaveCount(1);
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === 301);
 });
 
@@ -417,7 +418,7 @@ it('logs a reply that is not the ingest answer, such as a wrong host answering w
 
     $this->get('/tournaments/17')->assertOk();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === 200);
 });
 

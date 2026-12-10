@@ -16,10 +16,12 @@ use Throwable;
  * pass later (unreachable server, timeout, 429, 5xx) is released back to
  * the queue with a growing delay; any other answer ends the job, as a retry
  * would get the same one. The server counts an event's uuid once, so a
- * retry never doubles it. The job never throws: a thrown exception would be
- * reported by the worker on every attempt, and on the sync queue it would
- * reach the code the events were captured in. After the last attempt the
- * signals are dropped with a log line, never a failed job.
+ * retry never doubles it. The job never throws, a broken setting or a log
+ * that is down included: a thrown exception would be reported by the
+ * worker on every attempt, and on the sync queue it would reach the code
+ * the events were captured in. A retried attempt is a warning in the log;
+ * after the last attempt the signals are dropped with an error there, never
+ * a failed job.
  */
 class SendSignals implements ShouldQueue
 {
@@ -41,13 +43,12 @@ class SendSignals implements ShouldQueue
 
     public function handle(HooteryAgent $agent): void
     {
-        if (! $agent->isEnabled()) {
-            return;
-        }
-
-        $timeout = config()->float('hootery.event_timeout');
-
         try {
+            if (! $agent->isEnabled()) {
+                return;
+            }
+
+            $timeout = config()->float('hootery.event_timeout');
             $response = $agent->postSignals($this->signals, $timeout, $timeout);
         } catch (Throwable $exception) {
             $this->retryOrDrop($agent, null, $exception->getMessage());
@@ -65,19 +66,21 @@ class SendSignals implements ShouldQueue
     }
 
     /**
-     * Release the job for another attempt, or, after the last one, log the
-     * lost signals and let the job end. Without a queue job (the handler called
-     * directly) and on the sync queue, which runs a job once and ignores a
-     * release, nothing could run it again, so the first attempt is the last.
+     * Release the job for another attempt, with a warning in the log, or,
+     * after the last one, log the lost signals as an error and let the job
+     * end. Without a queue job (the handler called directly) and on the
+     * sync queue, which runs a job once and ignores a release, nothing
+     * could run it again, so the first attempt is the last.
      */
     private function retryOrDrop(HooteryAgent $agent, ?int $status, string $error): void
     {
         if ($this->job !== null && ! $this->job instanceof SyncJob && $this->attempts() < $this->tries) {
+            $agent->logRetriedDelivery($status, $error, $this->attempts());
             $this->release($this->backoff[min($this->attempts(), count($this->backoff)) - 1]);
 
             return;
         }
 
-        $agent->warnAboutFailedDelivery($status, $error);
+        $agent->logFailedDelivery($status, $error);
     }
 }

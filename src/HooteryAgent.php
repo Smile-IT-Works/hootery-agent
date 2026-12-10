@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Siw\HooteryAgent;
 
 use Carbon\CarbonInterface;
+use Closure;
 use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Http\Kernel as HttpKernel;
 use Illuminate\Http\Client\Response as ClientResponse;
 use Illuminate\Http\Request;
@@ -78,6 +80,12 @@ class HooteryAgent
     public const string FALLBACK_EVENT_NAMESPACE = 'App\Events';
 
     /**
+     * How long one kind of log line stays quiet after it was written, so a
+     * lasting problem cannot flood the app's log.
+     */
+    public const int LOG_QUIET_SECONDS = 600;
+
+    /**
      * How every signal's time is sent: UTC with microseconds.
      */
     public const string TIMESTAMP_FORMAT = 'Y-m-d\TH:i:s.u\Z';
@@ -114,6 +122,23 @@ class HooteryAgent
      * one. A queue worker or a console command never has it.
      */
     private ?HttpKernel $httpKernel = null;
+
+    /**
+     * The event classes in the namespace whose names the server would
+     * refuse, kept for the life of the process so each is checked and
+     * logged once, not on every dispatch.
+     *
+     * @var array<class-string, true>
+     */
+    private array $refusedEventClasses = [];
+
+    /**
+     * Whether the agent's own SendSignals job is being pushed or processed
+     * right now. Nothing is captured meanwhile: an app listener on the
+     * queue's own events that dispatches an app event would otherwise make
+     * every send cause the next one.
+     */
+    private bool $sendingSignals = false;
 
     /**
      * The artisan commands running now, outermost first.
@@ -162,7 +187,7 @@ class HooteryAgent
         try {
             return $this->eventNamespace = app()->getNamespace().'Events';
         } catch (Throwable $exception) {
-            $this->warnOnceOrNever('hootery-agent:namespace-not-detected', 'Hootery agent could not detect the app namespace', [
+            $this->warnOnce('hootery-agent:namespace-not-detected', 'Hootery agent could not detect the app namespace', [
                 'namespace' => self::FALLBACK_EVENT_NAMESPACE,
                 'error' => $exception->getMessage(),
             ]);
@@ -178,6 +203,7 @@ class HooteryAgent
      * read. The uuid, the time and the trace id are taken now; the event
      * joins the buffer only once the open database transactions commit, so
      * an event of work that rolls back never counts.
+     * Nothing is captured while the agent's own job is pushed or processed.
      * Never throws: a failure loses the event, with a log line, never the
      * app's own work. Not part of the public API.
      *
@@ -190,7 +216,7 @@ class HooteryAgent
         try {
             $event = $payload[0] ?? null;
 
-            if (! is_object($event)) {
+            if ($this->sendingSignals || ! is_object($event)) {
                 return;
             }
 
@@ -216,7 +242,7 @@ class HooteryAgent
 
             app()->bound('db.transactions') ? app('db.transactions')->addCallback($buffer) : $buffer();
         } catch (Throwable $exception) {
-            $this->warnOnceOrNever('hootery-agent:event-not-captured', 'Hootery agent could not capture an event', [
+            $this->errorOnce('hootery-agent:event-not-captured', 'Hootery agent could not capture an event', [
                 'error' => $exception->getMessage(),
             ]);
         }
@@ -247,18 +273,60 @@ class HooteryAgent
     }
 
     /**
-     * Hand over the events captured so far once a queued job or an artisan
-     * command is over, as nothing else would outside a web request. Inside
-     * one this does nothing: on the sync queue a job ends before the
-     * response is out, and so does the agent's own SendSignals job, so the
-     * hand-over waits for the request to end. Not part of the public API.
+     * Note that a queued job is about to be processed: while it is the
+     * agent's own, nothing is captured. Never throws. Not part of the
+     * public API.
      *
      * @internal
      */
-    public function workFinished(): void
+    public function jobProcessing(mixed $job): void
+    {
+        if ($this->isOwnJob($job)) {
+            $this->sendingSignals = true;
+        }
+    }
+
+    /**
+     * Note that an attempt of a queued job is over, however it ended
+     * (processed, failed, or thrown and kept for a retry), and hand over
+     * the events captured during it. The end of the agent's own job hands
+     * nothing over, so a send can never cause the next one; what was
+     * captured around it waits for the next hand-over. Never throws. Not
+     * part of the public API.
+     *
+     * @internal
+     */
+    public function jobAttempted(mixed $job): void
+    {
+        $this->sendingSignals = false;
+
+        if (! $this->isOwnJob($job)) {
+            $this->workFinished();
+        }
+    }
+
+    /**
+     * Hand over the events captured so far once a queued job or an artisan
+     * command is over, as nothing else would outside a web request. Inside
+     * one this does nothing: on the sync queue a job ends before the
+     * response is out, so the hand-over waits for the request to end.
+     */
+    private function workFinished(): void
     {
         if (! $this->inWebRequest()) {
             $this->handEventsOver();
+        }
+    }
+
+    /**
+     * Whether the queue job is the agent's own SendSignals job.
+     */
+    private function isOwnJob(mixed $job): bool
+    {
+        try {
+            return $job instanceof Job && $job->resolveName() === SendSignals::class;
+        } catch (Throwable) {
+            return false;
         }
     }
 
@@ -315,8 +383,10 @@ class HooteryAgent
     /**
      * Record the finished request, send it with the exceptions recorded
      * during it and hand over the events captured during it. Called by the
-     * HTTP kernel after the response is sent. The trace id ends with the
-     * request, whether or not anything was sent.
+     * HTTP kernel after the response is sent. The events are handed over
+     * and the trace id ends with the request, whether or not the request
+     * itself could be recorded; a failure there is a log line, never a
+     * reported exception, which the agent would capture as the app's own.
      */
     public function requestFinished(CarbonInterface $startedAt, Request $request, Response $response): void
     {
@@ -335,11 +405,15 @@ class HooteryAgent
             if ($this->signals !== []) {
                 $this->send();
             }
-
-            $this->handEventsOver();
-        } catch (Throwable) {
+        } catch (Throwable $exception) {
             $this->signals = [];
+
+            $this->errorOnce('hootery-agent:request-not-recorded', 'Hootery agent could not record a request', [
+                'exception' => $exception::class,
+                'error' => $exception->getMessage(),
+            ]);
         } finally {
+            $this->handEventsOver();
             $this->traceId = null;
         }
     }
@@ -482,19 +556,23 @@ class HooteryAgent
      * The event's name: its class relative to the events namespace. Null
      * for a class outside that namespace, and for a name the server would
      * refuse (an anonymous class, a letter outside ASCII, too long), which
-     * is dropped with a log line.
+     * is dropped with a log line the first time the class is seen.
+     *
+     * @param  class-string  $class
      */
     private function eventName(string $class): ?string
     {
         $prefix = $this->eventNamespace().'\\';
 
-        if (! str_starts_with($class, $prefix)) {
+        if (isset($this->refusedEventClasses[$class]) || ! str_starts_with($class, $prefix)) {
             return null;
         }
 
         $name = substr($class, strlen($prefix));
 
         if (strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
+            $this->refusedEventClasses[$class] = true;
+
             // An anonymous class carries the file it was declared in after a NUL byte.
             $this->warnOnce('hootery-agent:invalid-event-name', 'Hootery agent dropped an event with an invalid name', [
                 'name' => Str::before($name, "\0"),
@@ -552,8 +630,9 @@ class HooteryAgent
 
     /**
      * Hand the buffered events to one SendSignals job on the app's queue
-     * and forget them. The buffer is emptied first, so the job finishing
-     * (at once on the sync queue) finds nothing to hand over again.
+     * and forget them. The buffer is emptied first, and nothing is captured
+     * while the job is pushed (and, on the sync queue, run), so the push
+     * itself never fills the buffer again.
      * Never throws: a queue that is down or misconfigured loses the events,
      * with a log line.
      */
@@ -565,6 +644,7 @@ class HooteryAgent
 
         $events = $this->events;
         $this->events = [];
+        $this->sendingSignals = true;
 
         try {
             // The job opts out of a queue connection's own after_commit: the
@@ -574,10 +654,12 @@ class HooteryAgent
                 (new SendSignals($events))->onQueue(config('hootery.queue'))->beforeCommit(),
             );
         } catch (Throwable $exception) {
-            $this->warnOnceOrNever('hootery-agent:events-not-queued', 'Hootery agent could not queue events', [
+            $this->errorOnce('hootery-agent:events-not-queued', 'Hootery agent could not queue events', [
                 'events' => count($events),
                 'error' => $exception->getMessage(),
             ]);
+        } finally {
+            $this->sendingSignals = false;
         }
     }
 
@@ -657,8 +739,9 @@ class HooteryAgent
 
     /**
      * Post the recorded signals to the server and forget them, whatever the
-     * outcome. A failed post is logged, so a wrong token or an unreachable
-     * server shows up in the app's log instead of as a quiet dashboard.
+     * outcome. A failed post is never retried here, so it is logged as an
+     * error: a wrong token or an unreachable server shows up in the app's
+     * log instead of as a quiet dashboard.
      */
     private function send(): void
     {
@@ -673,7 +756,7 @@ class HooteryAgent
                 config()->float('hootery.timeout'),
             );
         } catch (Throwable $exception) {
-            $this->warnAboutFailedDelivery(null, $exception->getMessage());
+            $this->logFailedDelivery(null, $exception->getMessage());
 
             return;
         }
@@ -703,7 +786,8 @@ class HooteryAgent
 
     /**
      * Log a reply that is not the ingest answer, or one that rejected some
-     * of the signals. Not part of the public API.
+     * of the signals, as an error: those signals are lost. Never throws.
+     * Not part of the public API.
      *
      * @internal
      */
@@ -711,13 +795,13 @@ class HooteryAgent
     {
         // Only the ingest answer counts: a wrong host can answer 200 too.
         if ($response->status() !== 202 || ! is_int($response->json('accepted'))) {
-            $this->warnAboutFailedDelivery($response->status(), $response->reason());
+            $this->logFailedDelivery($response->status(), $response->reason());
 
             return;
         }
 
         if ((int) $response->json('rejected', 0) > 0) {
-            $this->warnOnce('hootery-agent:signals-rejected', 'Hootery server rejected signals', [
+            $this->errorOnce('hootery-agent:signals-rejected', 'Hootery server rejected signals', [
                 'url' => $this->ingestUrl(),
                 'rejected' => (int) $response->json('rejected'),
                 'errors' => $response->json('errors', []),
@@ -726,14 +810,15 @@ class HooteryAgent
     }
 
     /**
-     * Log a post that did not arrive, so a wrong token or an unreachable
-     * server shows up in the app's log. Not part of the public API.
+     * Log a post that did not arrive and will not be tried again as an
+     * error, so a wrong token or an unreachable server shows up in the
+     * app's log. Never throws. Not part of the public API.
      *
      * @internal
      */
-    public function warnAboutFailedDelivery(?int $status, string $error): void
+    public function logFailedDelivery(?int $status, string $error): void
     {
-        $this->warnOnce('hootery-agent:delivery-failed', 'Hootery agent could not deliver signals', [
+        $this->errorOnce('hootery-agent:delivery-failed', 'Hootery agent could not deliver signals', [
             'url' => $this->ingestUrl(),
             'status' => $status,
             'error' => $error,
@@ -741,18 +826,33 @@ class HooteryAgent
     }
 
     /**
-     * Log a warning as warnOnce() does, where even a failing log must not
-     * reach the app: when the log is down as well, the line is lost.
+     * Log an attempt to post that did not arrive and will be tried again,
+     * as a warning. Never throws. Not part of the public API.
      *
-     * @param  array<string, mixed>  $context
+     * @internal
      */
-    private function warnOnceOrNever(string $key, string $message, array $context): void
+    public function logRetriedDelivery(?int $status, string $error, int $attempt): void
     {
-        try {
-            $this->warnOnce($key, $message, $context);
-        } catch (Throwable) {
-            //
-        }
+        $this->warnOnce('hootery-agent:delivery-retried', 'Hootery agent will retry delivering signals', [
+            'url' => $this->ingestUrl(),
+            'status' => $status,
+            'error' => $error,
+            'attempt' => $attempt,
+        ]);
+    }
+
+    /**
+     * Log that the app's events are not listened for because setting the
+     * listeners up failed as the app booted, as a warning: the app carries
+     * on without them. Never throws. Not part of the public API.
+     *
+     * @internal
+     */
+    public function logEventCaptureNotStarted(string $error): void
+    {
+        $this->warnOnce('hootery-agent:event-capture-not-started', 'Hootery agent could not start capturing events', [
+            'error' => $error,
+        ]);
     }
 
     /**
@@ -764,21 +864,44 @@ class HooteryAgent
     }
 
     /**
-     * Log a warning at most once every ten minutes per kind, so a lasting
-     * problem cannot flood the app's log. A plain log line, never a reported
-     * exception, so the agent cannot capture its own failure.
+     * Log a warning (odd, but handled) at most once every ten minutes per
+     * kind. Never throws.
      *
      * @param  array<string, mixed>  $context
      */
     private function warnOnce(string $key, string $message, array $context): void
     {
-        $warn = fn () => Log::warning($message, $context);
+        $this->logOnce($key, fn () => Log::warning($message, $context));
+    }
 
+    /**
+     * Log an error (something was lost) at most once every ten minutes per
+     * kind. Never throws.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    private function errorOnce(string $key, string $message, array $context): void
+    {
+        $this->logOnce($key, fn () => Log::error($message, $context));
+    }
+
+    /**
+     * Write a log line at most once per kind in LOG_QUIET_SECONDS, so a
+     * lasting problem cannot flood the app's log. A plain log line, never a
+     * reported exception, so the agent cannot capture its own failure.
+     * Never throws: when the cache that counts the lines is down the line
+     * is written anyway, and when the log is down as well it is lost.
+     */
+    private function logOnce(string $key, Closure $log): void
+    {
         try {
-            RateLimiter::attempt($key, maxAttempts: 1, callback: $warn, decaySeconds: 600);
+            try {
+                RateLimiter::attempt($key, maxAttempts: 1, callback: $log, decaySeconds: self::LOG_QUIET_SECONDS);
+            } catch (Throwable) {
+                $log();
+            }
         } catch (Throwable) {
-            // The cache that counts the warnings is down too: warn anyway.
-            $warn();
+            //
         }
     }
 }

@@ -11,8 +11,8 @@ use Illuminate\Contracts\Http\Kernel as HttpKernelContract;
 use Illuminate\Foundation\Exceptions\Handler;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Foundation\Http\Kernel as HttpKernel;
-use Illuminate\Queue\Events\JobFailed;
-use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobAttempted;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
 use Siw\HooteryAgent\Console\Commands\TestConnectionCommand;
@@ -74,18 +74,20 @@ class HooteryAgentServiceProvider extends ServiceProvider
     }
 
     /**
-     * Listen for the app's own events, and for the ends of queued jobs and
+     * Listen for the app's own events, and for the ends of job attempts and
      * artisan commands, where the captured events are handed over outside a
      * web request. Only while the agent is enabled, so an app without it
      * set up pays for no listener. The one wildcard covers the events
      * namespace alone, never every framework event. Each listener returns
-     * nothing: returning false would stop the app's own listeners.
+     * nothing: returning false would stop the app's own listeners. A
+     * failure here (a broken setting) leaves the app booting without the
+     * listeners, with a log line.
      */
     private function captureAppEvents(): void
     {
-        try {
-            $agent = $this->app->make(HooteryAgent::class);
+        $agent = $this->app->make(HooteryAgent::class);
 
+        try {
             if (! $agent->isEnabled()) {
                 return;
             }
@@ -94,8 +96,14 @@ class HooteryAgentServiceProvider extends ServiceProvider
                 $agent->appEventDispatched($payload);
             });
 
-            Event::listen([JobProcessed::class, JobFailed::class], function () use ($agent): void {
-                $agent->workFinished();
+            Event::listen(JobProcessing::class, function (JobProcessing $event) use ($agent): void {
+                $agent->jobProcessing($event->job);
+            });
+
+            // After every attempt, however it ended: a thrown attempt that
+            // is kept for a retry fires neither JobProcessed nor JobFailed.
+            Event::listen(JobAttempted::class, function (JobAttempted $event) use ($agent): void {
+                $agent->jobAttempted($event->job);
             });
 
             Event::listen(CommandStarting::class, function (CommandStarting $event) use ($agent): void {
@@ -105,8 +113,8 @@ class HooteryAgentServiceProvider extends ServiceProvider
             Event::listen(CommandFinished::class, function () use ($agent): void {
                 $agent->commandFinished();
             });
-        } catch (Throwable) {
-            // A broken setting must not stop the app from booting.
+        } catch (Throwable $exception) {
+            $agent->logEventCaptureNotStarted($exception->getMessage());
         }
     }
 }

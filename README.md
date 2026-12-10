@@ -77,7 +77,7 @@ It prints the project and environment the token belongs to, warns when that envi
 php artisan hootery:test || true
 ```
 
-Once deployed, any post that does not arrive (refused, unreachable, or failing for another reason) is logged in the app's own log as `Hootery agent could not deliver signals`, with the URL, status and error, at most once every ten minutes.
+Once deployed, any post that does not arrive (refused, unreachable, or failing for another reason) is logged in the app's own log as the error `Hootery agent could not deliver signals`, with the URL, status and error, at most once every ten minutes.
 
 ### Testing your app
 
@@ -110,7 +110,6 @@ A request and the exceptions reported during it share one `trace_id` and travel 
 - **Exception messages are sent as they are.** A database error's message contains its SQL with the bound values, which can include personal data. It goes only to your own Hootery server, but keep it in mind.
 - **Livewire interactions all post to one URL**, so they group as a single route for now.
 - **A request that never finishes normally** (a terminate middleware that throws, or under Octane an exception reported between requests) can leave signals behind that ride along with the next request's post.
-- **A job attempt that throws and is retried** hands its events over with the next job that finishes, or when the worker's command ends.
 - **A command that never ends** (a daemon of the app's own) hands its events over only each time 100 of them wait.
 
 ## Events
@@ -153,14 +152,15 @@ The lists live in the published `config/hootery.php`:
 Captured events wait in a buffer of their own, so a flood of them cannot push out a request or an exception. The buffer is handed to the app's queue as one job, `Siw\HooteryAgent\Jobs\SendSignals`, which posts all of it in one request, so the app needs a queue worker running. The hand-over happens:
 
 - in a web request, once the response is sent;
-- outside a web request, after each queued job, processed or failed, and after each artisan command;
+- outside a web request, after every attempt of a queued job, however it ended (processed, failed, or thrown and kept for a retry), and after each artisan command;
 - anywhere, as soon as 100 events wait: the full buffer becomes one job and nothing is dropped.
 
 An event in a web request carries that request's `trace_id`; outside a web request it has none.
 
-- A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min. The server counts an event's uuid once, so a retry never doubles it. After the last attempt the events are dropped with the usual `Hootery agent could not deliver signals` log line, never as a failed job.
-- Any other answer is not retried. A reply that is not the ingest answer (a refused token, a validation error, a wrong host) is logged as `Hootery agent could not deliver signals`; an ingest answer that rejected events is logged as `Hootery server rejected signals`, with the server's reasons. Each line appears at most once every ten minutes.
-- The agent never throws into the app. A queue that is down or misconfigured loses the events, never the app's own work, and is logged as `Hootery agent could not queue events`; a failure while capturing is logged as `Hootery agent could not capture an event`. Each line appears at most once every ten minutes. Nothing is captured while the agent is not enabled as the app boots.
+- A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min, each retried attempt logged as the warning `Hootery agent will retry delivering signals`. The server counts an event's uuid once, so a retry never doubles it. After the last attempt the events are dropped with the usual error `Hootery agent could not deliver signals`, never as a failed job.
+- Any other answer is not retried. A reply that is not the ingest answer (a refused token, a validation error, a wrong host) is logged as the error `Hootery agent could not deliver signals`; an ingest answer that rejected events is logged as the error `Hootery server rejected signals`, with the server's reasons. Each line appears at most once every ten minutes.
+- The agent never throws into the app. A queue that is down or misconfigured loses the events, never the app's own work, and is logged as the error `Hootery agent could not queue events`; a failure while capturing is logged as the error `Hootery agent could not capture an event`. A setting so broken that the listeners cannot be set up leaves the app booting without them, with the warning `Hootery agent could not start capturing events`. Each line appears at most once every ten minutes. Nothing is captured while the agent is not enabled as the app boots.
+- Nothing is captured while the agent's own job is pushed or processed, and the end of that job hands nothing over, so an app listener on the queue's own events (`JobProcessed`, `JobQueued`) that dispatches an app event cannot make one send cause the next.
 - **On the `sync` queue connection the send runs inline** at the hand-over, so that moment blocks for up to `HOOTERY_EVENT_TIMEOUT` and a failed send is not retried. In a web request that is after the response, except when 100 events fill the buffer before it.
 
 Events need a Hootery server that takes the signal envelope and the `event` type on its ingest.

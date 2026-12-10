@@ -69,15 +69,20 @@ it('posts its whole list to the ingest door in one request, with the token, and 
         && $request->data() === ['signals' => eventSignals()]);
     $job->assertNotReleased()->assertNotFailed();
     Log::shouldNotHaveReceived('warning');
+    Log::shouldNotHaveReceived('error');
 });
 
-it('retries a send that may pass later, after the backoff of its attempt', function (Closure $reply, int $attempt, int $delay) {
+it('retries a send that may pass later, after the backoff of its attempt, and logs the attempt as a warning', function (Closure $reply, int $attempt, int $delay) {
     Log::spy();
     Http::fake(['*' => $reply]);
 
     sendSignalsOnAttempt($attempt)->assertReleased($delay)->assertNotFailed();
 
-    Log::shouldNotHaveReceived('warning');
+    Log::shouldNotHaveReceived('error');
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent will retry delivering signals'
+        && array_keys($context) === ['url', 'status', 'error', 'attempt']
+        && $context['url'] === 'https://hootery.example.com/api/ingest'
+        && $context['attempt'] === $attempt);
 })->with([
     'a server error' => [fn () => Http::response('Nope', 500)],
     'an unavailable server' => [fn () => Http::response('Nope', 503)],
@@ -90,13 +95,24 @@ it('retries a send that may pass later, after the backoff of its attempt', funct
     'the fourth attempt' => [4, 900],
 ]);
 
-it('drops the signals quietly after the last attempt, with a log line instead of a failed job', function () {
+it('logs retried attempts at most once every ten minutes', function () {
+    Log::spy();
+    Http::fake(['*' => Http::response('Nope', 500)]);
+
+    sendSignalsOnAttempt(1);
+    sendSignalsOnAttempt(2);
+
+    Log::shouldHaveReceived('warning')->once();
+});
+
+it('drops the signals after the last attempt, with an error in the log instead of a failed job', function () {
     Log::spy();
     Http::fake(['*' => Http::response('Nope', 500)]);
 
     sendSignalsOnAttempt(5)->assertNotReleased()->assertNotFailed();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldNotHaveReceived('warning');
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === 500);
 });
 
@@ -107,7 +123,7 @@ it('logs the drop of a send that fails when it runs without a queue job, since n
     $job = new SendSignals(eventSignals());
     app()->call($job->handle(...));
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not deliver signals');
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not deliver signals');
 })->with([
     'a server error' => [fn () => Http::response('Nope', 500)],
     'an unreachable server' => [fn () => Http::failedConnection()],
@@ -119,7 +135,7 @@ it('never retries a send the server refused, and logs it', function (int $status
 
     sendSignalsOnAttempt()->assertNotReleased()->assertNotFailed();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not deliver signals'
         && $context['status'] === $status);
 })->with([401, 422]);
 
@@ -129,8 +145,29 @@ it('never retries signals the server rejected, and logs its reasons', function (
 
     sendSignalsOnAttempt()->assertNotReleased()->assertNotFailed();
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery server rejected signals'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery server rejected signals'
         && $context['rejected'] === 1);
+});
+
+it('never throws on a worker when the log is down as well', function (string $level, Closure $reply) {
+    Log::shouldReceive($level)->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
+    Http::fake(['*' => $reply]);
+
+    sendSignalsOnAttempt()->assertNotFailed();
+})->with([
+    'a refused send' => ['error', fn () => Http::response(['message' => 'No.'], 401)],
+    'a retried send' => ['warning', fn () => Http::response('Nope', 500)],
+    'rejected signals' => ['error', fn () => Http::response(['accepted' => 1, 'rejected' => 1, 'errors' => []], 202)],
+]);
+
+it('never throws on a worker when a setting is broken, and keeps the signals for a retry', function () {
+    Log::spy();
+    Http::fake();
+    config(['hootery.enabled' => 'not-a-boolean']);
+
+    sendSignalsOnAttempt()->assertReleased(10)->assertNotFailed();
+
+    Http::assertNothingSent();
 });
 
 it('sends nothing once the agent was switched off before the job ran', function () {

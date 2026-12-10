@@ -4,16 +4,21 @@ declare(strict_types=1);
 
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Http\Client\Request;
 use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobQueued;
+use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Siw\HooteryAgent\HooteryAgent;
 use Siw\HooteryAgent\Jobs\SendSignals;
@@ -55,6 +60,34 @@ class ScoreGameAndFail implements ShouldQueue
         event(new GameUpdated);
 
         throw new RuntimeException('Scoring failed');
+    }
+}
+
+/**
+ * An app job whose first attempt dispatches one event and throws, and that
+ * the queue then keeps for a second attempt.
+ */
+class ScoreGameAndRetry implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 2;
+
+    public function handle(): never
+    {
+        event(new GameUpdated);
+
+        throw new RuntimeException('Scoring failed');
+    }
+}
+
+class DoNothing implements ShouldQueue
+{
+    use Queueable;
+
+    public function handle(): void
+    {
+        //
     }
 }
 
@@ -136,6 +169,44 @@ function inWebRequest(Closure $work): void
     });
 
     test()->get('/work')->assertOk();
+}
+
+/**
+ * Switch the app to the database queue, whose jobs wait for a worker.
+ */
+function useDatabaseQueue(): void
+{
+    Schema::create('jobs', function (Blueprint $table): void {
+        $table->id();
+        $table->string('queue')->index();
+        $table->longText('payload');
+        $table->unsignedTinyInteger('attempts');
+        $table->unsignedInteger('reserved_at')->nullable();
+        $table->unsignedInteger('available_at');
+        $table->unsignedInteger('created_at');
+    });
+
+    config(['queue.default' => 'database']);
+}
+
+/**
+ * Run the next waiting job as a queue worker does, outside any command.
+ */
+function workNextJob(): void
+{
+    app('queue.worker')->runNextJob('database', 'default', new WorkerOptions);
+}
+
+/**
+ * The classes of the jobs waiting on the database queue.
+ *
+ * @return list<string>
+ */
+function waitingJobs(): array
+{
+    return DB::table('jobs')->orderBy('id')->pluck('payload')
+        ->map(fn (string $payload): string => json_decode($payload, true)['displayName'])
+        ->all();
 }
 
 /**
@@ -334,6 +405,18 @@ it('logs dropped names at most once every ten minutes', function () {
     Log::shouldHaveReceived('warning')->once();
 });
 
+it('checks a class the server would refuse once, however often it is dispatched', function () {
+    RateLimiter::shouldReceive('attempt')->once();
+
+    inWebRequest(function (): void {
+        event(new Zápas);
+        event(new Zápas);
+        event(new Zápas);
+    });
+
+    expect(sentEvents())->toBeEmpty();
+});
+
 it('buffers an event only once the transaction it fired in commits', function () {
     $postsBeforeCommit = null;
 
@@ -384,7 +467,7 @@ it('hands nothing over again when its own job finishes', function () {
 
     ScoreGame::dispatch();
 
-    expect($processed)->toBe([SendSignals::class, ScoreGame::class])
+    expect($processed)->toBe([ScoreGame::class, SendSignals::class])
         ->and(ingestPosts())->toHaveCount(1);
 });
 
@@ -393,6 +476,70 @@ it('sends the events of a queued job that failed after it', function () {
 
     expect(sentEvents())->toHaveCount(1)
         ->and(sentEvents()[0]['trace_id'])->toBeNull();
+});
+
+it('sends the events of a job attempt that throws and is kept for a retry after that attempt', function () {
+    useDatabaseQueue();
+    ScoreGameAndRetry::dispatch();
+
+    workNextJob();
+
+    expect(waitingJobs())->toEqualCanonicalizing([ScoreGameAndRetry::class, SendSignals::class]);
+});
+
+it('captures nothing while its own job is pushed or processed, so an app listener on the queue cannot keep it sending forever', function (string $queueEvent) {
+    useDatabaseQueue();
+    Event::listen($queueEvent, function (): void {
+        event(new GameUpdated);
+    });
+    DoNothing::dispatch();
+
+    workNextJob();
+    expect(waitingJobs())->toBe([SendSignals::class]);
+
+    workNextJob();
+    expect(waitingJobs())->toBe([])
+        ->and(sentEvents())->toHaveCount(1);
+
+    // The listener ran for the agent's own job as well: what it dispatched
+    // then is not waiting to ride along with the next app job's event.
+    DoNothing::dispatch();
+    workNextJob();
+    workNextJob();
+    expect(waitingJobs())->toBe([])
+        ->and(sentEvents())->toHaveCount(2);
+})->with([
+    'a listener on processed jobs' => [JobProcessed::class],
+    'a listener on queued jobs' => [JobQueued::class],
+]);
+
+it('hands nothing over at the end of its own job, so what was captured around it waits for the next app job', function () {
+    useDatabaseQueue();
+    event(new GameUpdated);
+    dispatch(new SendSignals([]));
+
+    workNextJob();
+    expect(waitingJobs())->toBe([]);
+
+    DoNothing::dispatch();
+    workNextJob();
+    expect(waitingJobs())->toBe([SendSignals::class]);
+});
+
+it('hands the events of a request over even when recording the request itself fails, and logs that failure', function () {
+    Log::spy();
+
+    inWebRequest(function (): void {
+        event(new GameUpdated);
+
+        config(['hootery.ignore_paths' => [new stdClass]]);
+    });
+
+    expect(sentEvents())->toHaveCount(1);
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not record a request'
+        && array_keys($context) === ['exception', 'error']
+        && $context['exception'] === Error::class
+        && filled($context['error']));
 });
 
 it('sends the events of an artisan command after it, with no trace id', function () {
@@ -509,7 +656,7 @@ it('never throws into the app when the queue cannot take the job, and logs the l
     });
 
     expect(sentEvents())->toBeEmpty();
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue events'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue events'
         && $context['events'] === 2
         && filled($context['error']));
 });
@@ -529,7 +676,7 @@ it('never throws into the app when the queue fails to take a full buffer as the 
     });
 
     expect($saved)->toBe('saved');
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue events'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue events'
         && $context['events'] === HooteryAgent::MAX_BUFFERED_EVENTS);
 });
 
@@ -550,7 +697,7 @@ it('never throws into the app when the queue connection itself defers pushes unt
             event(new GameUpdated);
         }
     });
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not queue events');
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not queue events');
     DB::connection('other')->commit();
 });
 
@@ -566,12 +713,12 @@ it('never throws into the app when it fails while capturing, and logs the lost e
 
     event(new GameUpdated);
 
-    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not capture an event'
+    Log::shouldHaveReceived('error')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not capture an event'
         && $context === ['error' => 'Transactions are broken']);
 });
 
 it('never throws into the app when the lost event cannot be logged either', function () {
-    Log::shouldReceive('warning')->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
+    Log::shouldReceive('error')->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
     app()->instance('db.transactions', new class
     {
         public function addCallback(): never
@@ -584,7 +731,7 @@ it('never throws into the app when the lost event cannot be logged either', func
 });
 
 it('never throws into the app when the lost events of a full buffer cannot be logged either', function () {
-    Log::shouldReceive('warning')->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
+    Log::shouldReceive('error')->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
     config(['queue.default' => 'missing']);
 
     foreach (range(1, HooteryAgent::MAX_BUFFERED_EVENTS) as $ignored) {
