@@ -70,12 +70,13 @@ class SendEvent implements ShouldQueue
 
     /**
      * Release the job for another attempt, or, after the last one, log the
-     * lost event and let the job end. The sync queue runs a job once and
-     * ignores a release, so there its first attempt is its last.
+     * lost event and let the job end. Without a queue job (the handler called
+     * directly) and on the sync queue, which runs a job once and ignores a
+     * release, nothing could run it again, so the first attempt is the last.
      */
     private function retryOrDrop(HooteryAgent $agent, ?int $status, string $error): void
     {
-        if ($this->attempts() < $this->tries && ! $this->job instanceof SyncJob) {
+        if ($this->job !== null && ! $this->job instanceof SyncJob && $this->attempts() < $this->tries) {
             $this->release($this->backoff[min($this->attempts(), count($this->backoff)) - 1]);
 
             return;

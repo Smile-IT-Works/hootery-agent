@@ -1,7 +1,7 @@
 {
     "$schema": "https://getcomposer.org/schema.json",
     "name": "siw/hootery-agent",
-    "description": "Captures requests and exceptions and sends them to a Hootery cloud.",
+    "description": "Captures requests and exceptions and sends them to a Hootery cloud, along with the business events the app publishes.",
     "keywords": [
         "laravel",
         "siw",

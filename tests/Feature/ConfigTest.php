@@ -81,3 +81,32 @@ it('switches masking off only for the usual ways of writing off in HOOTERY_MASK,
     'no' => ['no', false],
     'off in capitals' => ['OFF', false],
 ]);
+
+it('falls back to the default timeout when its variable is empty or zero, as that would mean no timeout', function (string $variable, string $key, float $default, string $value) {
+    $_SERVER[$variable] = $_ENV[$variable] = $value;
+
+    $config = require dirname(__DIR__, 2).'/config/hootery.php';
+
+    unset($_SERVER[$variable], $_ENV[$variable]);
+    expect($config[$key])->toBe($default);
+})->with([
+    'the connect timeout' => ['HOOTERY_CONNECT_TIMEOUT', 'connect_timeout', 0.2],
+    'the timeout' => ['HOOTERY_TIMEOUT', 'timeout', 0.5],
+    'the event timeout' => ['HOOTERY_EVENT_TIMEOUT', 'event_timeout', 3.0],
+])->with([
+    'empty' => [''],
+    'zero' => ['0'],
+]);
+
+it('reads a timeout from its variable', function (string $variable, string $key) {
+    $_SERVER[$variable] = $_ENV[$variable] = '1.5';
+
+    $config = require dirname(__DIR__, 2).'/config/hootery.php';
+
+    unset($_SERVER[$variable], $_ENV[$variable]);
+    expect($config[$key])->toBe(1.5);
+})->with([
+    'the connect timeout' => ['HOOTERY_CONNECT_TIMEOUT', 'connect_timeout'],
+    'the timeout' => ['HOOTERY_TIMEOUT', 'timeout'],
+    'the event timeout' => ['HOOTERY_EVENT_TIMEOUT', 'event_timeout'],
+]);
