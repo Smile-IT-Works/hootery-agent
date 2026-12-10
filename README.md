@@ -6,6 +6,8 @@ Captures requests and exceptions and sends them to a Hootery cloud, along with t
 
 ## Installation
 
+This version needs a Hootery server that takes the `signals` batch key and event signals.
+
 The package is not on Packagist, so Composer fetches it from its GitHub repository. Add the repository to the app's `composer.json`:
 
 ```json
@@ -122,11 +124,11 @@ A name is lowercase letters and digits in words joined by single `.`, `-` or `_`
 The event gets its uuid and time when `Hootery::event()` is called, and travels through the app's queue as the job `Siw\HooteryAgent\Jobs\SendEvent`, so the app needs a queue worker running. The job is pushed only once the open database transactions commit, so a registration that rolls back never counts. It works the same from a web request, a queued job, a console command or a webhook handler.
 
 - A send that may pass later (an unreachable or slow server, 429, 5xx) is retried up to five attempts in all, after 10 s, 1 min, 5 min and 15 min. After the last one the event is dropped with the usual `Hootery agent could not deliver signals` log line, never as a failed job.
-- A refused token, a refused event or any other answer is not retried; it is logged the same way.
-- `Hootery::event()` never throws into the app: a queue that is down or misconfigured loses the event, never the app's own work. Nothing is published while the agent is switched off.
+- Any other answer is not retried. A reply that is not the ingest answer (a refused token, a validation error, a wrong host) is logged as `Hootery agent could not deliver signals`; an ingest answer that rejected the event is logged as `Hootery server rejected signals`, with the server's reasons. Each line appears at most once every ten minutes.
+- `Hootery::event()` never throws into the app: a queue that is down or misconfigured loses the event, never the app's own work, and is logged as `Hootery agent could not queue an event` (at most once every ten minutes). Nothing is published while the agent is switched off.
 - **On the `sync` queue connection the send runs inline**, so the call blocks for up to `HOOTERY_EVENT_TIMEOUT` and a failed send is not retried.
 
-Events need a Hootery server that accepts them on its ingest (the `event` item type).
+Events need a Hootery server that accepts them on its ingest (the `event` signal type).
 
 ## Changelog
 

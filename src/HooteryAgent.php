@@ -106,7 +106,7 @@ class HooteryAgent
      * not enabled. A name the server would refuse, or one that is not a
      * string at all, is dropped with a log line.
      * Never throws: a full queue or a missing connection loses the event,
-     * never the app's own work.
+     * with a log line, never the app's own work.
      */
     public function event(mixed $name): void
     {
@@ -125,22 +125,22 @@ class HooteryAgent
 
             $job = (new SendEvent((string) Str::uuid7(), $name, now()->utc()->format(self::TIMESTAMP_FORMAT)))
                 ->onQueue(config('hootery.queue'))
-                ->afterCommit();
+                ->beforeCommit();
 
-            // Deferred here rather than by the queue, so a push that fails
-            // at commit time is caught below instead of thrown out of the
-            // app's transaction.
+            // Deferred here, and only here: the job opts out of a queue
+            // connection's own after_commit, so a push that fails at commit
+            // time is caught below instead of thrown out of a transaction.
             $push = function () use ($job): void {
                 try {
                     app(Dispatcher::class)->dispatch($job);
-                } catch (Throwable) {
-                    //
+                } catch (Throwable $exception) {
+                    $this->warnAboutEventNotQueued($exception);
                 }
             };
 
             app()->bound('db.transactions') ? app('db.transactions')->addCallback($push) : $push();
-        } catch (Throwable) {
-            //
+        } catch (Throwable $exception) {
+            $this->warnAboutEventNotQueued($exception);
         }
     }
 
@@ -489,6 +489,23 @@ class HooteryAgent
             'status' => $status,
             'error' => $error,
         ]);
+    }
+
+    /**
+     * Log an event that never reached the queue, so a queue that is down or
+     * misconfigured shows up in the app's log instead of as events that
+     * never arrive. Never throws, as event() promises: when the log is down
+     * as well, the event is lost without a trace.
+     */
+    private function warnAboutEventNotQueued(Throwable $exception): void
+    {
+        try {
+            $this->warnOnce('hootery-agent:event-not-queued', 'Hootery agent could not queue an event', [
+                'error' => $exception->getMessage(),
+            ]);
+        } catch (Throwable) {
+            //
+        }
     }
 
     /**

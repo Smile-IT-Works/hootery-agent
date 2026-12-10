@@ -24,8 +24,7 @@ it('queues one job carrying the name, a uuid and the moment of the call', functi
     Queue::assertPushed(SendEvent::class, 1);
     Queue::assertPushed(SendEvent::class, fn (SendEvent $job): bool => $job->name === 'user.registered'
         && Str::isUuid($job->uuid)
-        && $job->occurredAt === '2026-12-10T12:00:00.123456Z'
-        && $job->afterCommit === true);
+        && $job->occurredAt === '2026-12-10T12:00:00.123456Z');
 });
 
 it('gives every event its own uuid', function () {
@@ -181,18 +180,22 @@ it('never throws into the app when the send fails on the sync queue', function (
     'a refused token' => [fn () => Http::response(['message' => 'Unauthenticated.'], 401)],
 ]);
 
-it('never throws into the app when the queue connection does not exist', function () {
+it('never throws into the app when the queue connection does not exist, and logs the lost event', function () {
+    Log::spy();
     Http::fake();
     config(['queue.default' => 'missing']);
 
     Hootery::event('user.registered');
 
     Http::assertNothingSent();
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue an event'
+        && filled($context['error']));
 });
 
-it('never throws into the app when the queue fails to take the job as the transaction commits', function () {
+it('never throws into the app when the queue fails to take the job as the transaction commits, and logs the lost event', function () {
     // The database queue without its jobs table: the connection resolves,
     // and the push fails only once the transaction has committed.
+    Log::spy();
     config(['queue.default' => 'database']);
 
     $registered = DB::transaction(function (): string {
@@ -202,4 +205,73 @@ it('never throws into the app when the queue fails to take the job as the transa
     });
 
     expect($registered)->toBe('registered');
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue an event'
+        && filled($context['error']));
+});
+
+it('never throws into the app when a push fails while another connection holds a transaction open', function () {
+    // The job is not deferred a second time by the queue, so the failed push
+    // is caught here, not thrown by the other connection's commit.
+    Log::spy();
+    config([
+        'queue.default' => 'database',
+        'database.connections.other' => config('database.connections.testing'),
+    ]);
+
+    DB::connection('other')->beginTransaction();
+    DB::transaction(fn () => Hootery::event('user.registered'));
+    DB::connection('other')->commit();
+
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not queue an event');
+});
+
+it('never throws into the app when the queue connection itself defers pushes until commit', function () {
+    // A connection set to after_commit would defer the push into another
+    // connection's open transaction; the job opts out, so the failed push is
+    // still caught here.
+    Log::spy();
+    config([
+        'queue.default' => 'database',
+        'queue.connections.database.after_commit' => true,
+        'database.connections.other' => config('database.connections.testing'),
+    ]);
+
+    DB::connection('other')->beginTransaction();
+    DB::transaction(fn () => Hootery::event('user.registered'));
+    DB::connection('other')->commit();
+
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not queue an event');
+});
+
+it('never throws into the app when the agent fails before it can push, and logs the lost event', function () {
+    Log::spy();
+    app()->instance('db.transactions', new class
+    {
+        public function addCallback(): never
+        {
+            throw new RuntimeException('Transactions are broken');
+        }
+    });
+
+    Hootery::event('user.registered');
+
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not queue an event'
+        && $context === ['error' => 'Transactions are broken']);
+});
+
+it('logs events that could not be queued at most once every ten minutes', function () {
+    Log::spy();
+    config(['queue.default' => 'missing']);
+
+    Hootery::event('user.registered');
+    Hootery::event('user.registered');
+
+    Log::shouldHaveReceived('warning')->once();
+});
+
+it('never throws into the app when the lost event cannot be logged either', function () {
+    Log::shouldReceive('warning')->atLeast()->once()->andThrow(new RuntimeException('The log is down'));
+    config(['queue.default' => 'missing']);
+
+    Hootery::event('user.registered');
 });

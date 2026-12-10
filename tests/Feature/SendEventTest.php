@@ -82,6 +82,19 @@ it('drops the event quietly after the last attempt, with a log line instead of a
         && $context['status'] === 500);
 });
 
+it('logs the drop of a send that fails when it runs without a queue job, since nothing could release it', function (Closure $reply) {
+    Log::spy();
+    Http::fake(['*' => $reply]);
+
+    $job = new SendEvent('019b0a52-7c1e-7000-8000-000000000000', 'user.registered', '2026-12-10T12:00:00.123456Z');
+    app()->call($job->handle(...));
+
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message): bool => $message === 'Hootery agent could not deliver signals');
+})->with([
+    'a server error' => [fn () => Http::response('Nope', 500)],
+    'an unreachable server' => [fn () => Http::failedConnection()],
+]);
+
 it('never retries a send the server refused, and logs it', function (int $status) {
     Log::spy();
     Http::fake(['*' => Http::response(['message' => 'No.'], $status)]);
