@@ -23,7 +23,7 @@ return [
     'token' => env('HOOTERY_TOKEN'),
 
     /*
-    | Request paths whose request events are never sent, as patterns for
+    | Request paths whose request signals are never sent, as patterns for
     | Request::is(). An exception during such a request is still sent. Keep
     | them narrow: a broad pattern silently drops real pages.
     */

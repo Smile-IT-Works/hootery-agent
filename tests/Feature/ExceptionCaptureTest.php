@@ -28,35 +28,35 @@ beforeEach(function () {
 });
 
 /**
- * The events of the one ingest post the agent made.
+ * The signals of the one ingest post the agent made.
  *
  * @return list<array<string, mixed>>
  */
-function postedEvents(): array
+function postedSignals(): array
 {
     $posts = Http::recorded(fn (Request $request): bool => str_ends_with($request->url(), '/api/ingest'));
 
     expect($posts)->toHaveCount(1);
 
-    return $posts->first()[0]->data()['events'];
+    return $posts->first()[0]->data()['signals'];
 }
 
 /**
- * The exception events of the one ingest post.
+ * The exception signals of the one ingest post.
  *
  * @return list<array<string, mixed>>
  */
 function postedExceptions(): array
 {
-    return array_values(array_filter(postedEvents(), fn (array $event): bool => $event['type'] === 'exception'));
+    return array_values(array_filter(postedSignals(), fn (array $signal): bool => $signal['type'] === 'exception'));
 }
 
 it('sends an exception that ends a request together with that request', function () {
     $this->get('/boom')->assertServerError();
 
-    expect(postedEvents())->toHaveCount(2)
-        ->and(collect(postedEvents())->pluck('type')->sort()->values()->all())->toBe(['exception', 'request'])
-        ->and(collect(postedEvents())->firstWhere('type', 'request')['status_code'])->toBe(500);
+    expect(postedSignals())->toHaveCount(2)
+        ->and(collect(postedSignals())->pluck('type')->sort()->values()->all())->toBe(['exception', 'request'])
+        ->and(collect(postedSignals())->firstWhere('type', 'request')['status_code'])->toBe(500);
 });
 
 it('records the class, message, code and the app-relative place it was thrown', function () {
@@ -115,7 +115,7 @@ it('sends an exception reported by hand during a successful request', function (
 
     expect(postedExceptions())->toHaveCount(1)
         ->and(postedExceptions()[0]['exception_class'])->toBe(LogicException::class)
-        ->and(collect(postedEvents())->firstWhere('type', 'request')['status_code'])->toBe(200);
+        ->and(collect(postedSignals())->firstWhere('type', 'request')['status_code'])->toBe(200);
 });
 
 it('skips exceptions the app does not report', function () {
@@ -191,7 +191,7 @@ it('leaves the app logging its own exceptions as before', function () {
 it('gives a request and its exceptions one shared trace id', function () {
     $this->get('/boom');
 
-    $traceIds = collect(postedEvents())->pluck('trace_id')->unique();
+    $traceIds = collect(postedSignals())->pluck('trace_id')->unique();
     expect($traceIds)->toHaveCount(1)
         ->and(Str::isUuid($traceIds->first()))->toBeTrue();
 });
@@ -201,8 +201,8 @@ it('starts a new trace id for every request', function () {
     $this->get('/reported');
 
     $posts = Http::recorded(fn (Request $request): bool => str_ends_with($request->url(), '/api/ingest'));
-    $firstIds = collect($posts[0][0]->data()['events'])->pluck('trace_id')->unique();
-    $secondIds = collect($posts[1][0]->data()['events'])->pluck('trace_id')->unique();
+    $firstIds = collect($posts[0][0]->data()['signals'])->pluck('trace_id')->unique();
+    $secondIds = collect($posts[1][0]->data()['signals'])->pluck('trace_id')->unique();
 
     expect($firstIds)->toHaveCount(1)
         ->and($secondIds)->toHaveCount(1)
