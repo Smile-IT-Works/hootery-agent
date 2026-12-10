@@ -15,6 +15,8 @@ it('merges the agent config under the hootery key with safe defaults', function 
         'connect_timeout' => 0.2,
         'timeout' => 0.5,
         'mask' => true,
+        'queue' => null,
+        'event_timeout' => 3.0,
     ]);
 });
 

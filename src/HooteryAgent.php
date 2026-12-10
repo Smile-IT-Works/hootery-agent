@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Siw\HooteryAgent;
 
 use Carbon\CarbonInterface;
+use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Http\Client\Response as ClientResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Http;
@@ -12,6 +14,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\View\ViewException;
+use Siw\HooteryAgent\Jobs\SendEvent;
 use Symfony\Component\ErrorHandler\Error\FatalError;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
@@ -20,7 +23,8 @@ use Throwable;
  * Collects this app's signals during a request and sends them to the Hootery
  * server once the response has gone out. A failed send is dropped, never
  * retried and never reported, so the agent can neither slow the app down for
- * long nor break it, nor loop on its own errors.
+ * long nor break it, nor loop on its own errors. Events the app publishes
+ * travel apart from that, through the app's queue (SendEvent).
  */
 class HooteryAgent
 {
@@ -52,6 +56,19 @@ class HooteryAgent
     public const string PLAIN_SEGMENT_PATTERN = '/^\.?[a-z]{1,20}(?:[-_.][a-z]{1,20})*$/';
 
     /**
+     * An event name the server accepts: lowercase words and digits joined
+     * by single dots, dashes or underscores, such as user.registered.
+     */
+    public const string EVENT_NAME_PATTERN = '/^[a-z0-9]+([._-][a-z0-9]+)*$/D';
+
+    public const int MAX_EVENT_NAME_CHARACTERS = 64;
+
+    /**
+     * How every signal's time is sent: UTC with microseconds.
+     */
+    public const string TIMESTAMP_FORMAT = 'Y-m-d\TH:i:s.u\Z';
+
+    /**
      * The signals recorded since the last send.
      *
      * @var list<array<string, mixed>>
@@ -79,6 +96,52 @@ class HooteryAgent
         return config()->boolean('hootery.enabled')
             && filled(config('hootery.url'))
             && filled(config('hootery.token'));
+    }
+
+    /**
+     * Publish a business fact that just happened in the app, such as
+     * user.registered. Its uuid and time are taken now; the job that sends
+     * it is pushed only once the open database transactions commit, so a
+     * rolled-back fact never counts, and never at all while the agent is
+     * not enabled. A name the server would refuse, or one that is not a
+     * string at all, is dropped with a log line.
+     * Never throws: a full queue or a missing connection loses the event,
+     * never the app's own work.
+     */
+    public function event(mixed $name): void
+    {
+        try {
+            if (! $this->isEnabled()) {
+                return;
+            }
+
+            if (! is_string($name) || strlen($name) > self::MAX_EVENT_NAME_CHARACTERS || preg_match(self::EVENT_NAME_PATTERN, $name) !== 1) {
+                $this->warnOnce('hootery-agent:invalid-event-name', 'Hootery agent dropped an event with an invalid name', [
+                    'name' => is_string($name) ? $name : get_debug_type($name),
+                ]);
+
+                return;
+            }
+
+            $job = (new SendEvent((string) Str::uuid7(), $name, now()->utc()->format(self::TIMESTAMP_FORMAT)))
+                ->onQueue(config('hootery.queue'))
+                ->afterCommit();
+
+            // Deferred here rather than by the queue, so a push that fails
+            // at commit time is caught below instead of thrown out of the
+            // app's transaction.
+            $push = function () use ($job): void {
+                try {
+                    app(Dispatcher::class)->dispatch($job);
+                } catch (Throwable) {
+                    //
+                }
+            };
+
+            app()->bound('db.transactions') ? app('db.transactions')->addCallback($push) : $push();
+        } catch (Throwable) {
+            //
+        }
     }
 
     /**
@@ -169,7 +232,7 @@ class HooteryAgent
         $signal = [
             'type' => 'request',
             'trace_id' => $this->traceId(),
-            'occurred_at' => $startedAt->copy()->utc()->format('Y-m-d\TH:i:s.u\Z'),
+            'occurred_at' => $startedAt->copy()->utc()->format(self::TIMESTAMP_FORMAT),
             'method' => $request->getMethod(),
             'path' => mb_substr($matchedRoute instanceof Route ? '/'.ltrim($matchedRoute->uri(), '/') : self::UNMATCHED_PATH, 0, self::MAX_PATH_CHARACTERS),
             'status_code' => $response->getStatusCode(),
@@ -294,7 +357,7 @@ class HooteryAgent
         return [
             'type' => 'exception',
             'trace_id' => $this->traceId(),
-            'occurred_at' => now()->utc()->format('Y-m-d\TH:i:s.u\Z'),
+            'occurred_at' => now()->utc()->format(self::TIMESTAMP_FORMAT),
             'exception_class' => Str::before($exception::class, "\0"),
             'message' => mb_substr($exception->getMessage(), 0, self::MAX_MESSAGE_CHARACTERS),
             'payload' => [
@@ -353,32 +416,60 @@ class HooteryAgent
         $signals = $this->signals;
         $this->signals = [];
         $this->traceId = null;
-        $url = rtrim((string) config('hootery.url'), '/').'/api/ingest';
 
         try {
-            // Never redirected: a redirect would carry the token elsewhere.
-            $response = Http::acceptJson()
-                ->withoutRedirecting()
-                ->withToken((string) config('hootery.token'))
-                ->connectTimeout(config()->float('hootery.connect_timeout'))
-                ->timeout(config()->float('hootery.timeout'))
-                ->post($url, ['signals' => $signals]);
+            $response = $this->postSignals(
+                $signals,
+                config()->float('hootery.connect_timeout'),
+                config()->float('hootery.timeout'),
+            );
         } catch (Throwable $exception) {
-            $this->warnAboutFailedDelivery($url, null, $exception->getMessage());
+            $this->warnAboutFailedDelivery(null, $exception->getMessage());
 
             return;
         }
 
+        $this->checkIngestAnswer($response);
+    }
+
+    /**
+     * Post signals to the server's ingest door with this environment's
+     * token. Shared by the request path and SendEvent; not part of the
+     * public API.
+     *
+     * @internal
+     *
+     * @param  list<array<string, mixed>>  $signals
+     */
+    public function postSignals(array $signals, float $connectTimeout, float $timeout): ClientResponse
+    {
+        // Never redirected: a redirect would carry the token elsewhere.
+        return Http::acceptJson()
+            ->withoutRedirecting()
+            ->withToken((string) config('hootery.token'))
+            ->connectTimeout($connectTimeout)
+            ->timeout($timeout)
+            ->post($this->ingestUrl(), ['signals' => $signals]);
+    }
+
+    /**
+     * Log a reply that is not the ingest answer, or one that rejected some
+     * of the signals. Not part of the public API.
+     *
+     * @internal
+     */
+    public function checkIngestAnswer(ClientResponse $response): void
+    {
         // Only the ingest answer counts: a wrong host can answer 200 too.
         if ($response->status() !== 202 || ! is_int($response->json('accepted'))) {
-            $this->warnAboutFailedDelivery($url, $response->status(), $response->reason());
+            $this->warnAboutFailedDelivery($response->status(), $response->reason());
 
             return;
         }
 
         if ((int) $response->json('rejected', 0) > 0) {
             $this->warnOnce('hootery-agent:signals-rejected', 'Hootery server rejected signals', [
-                'url' => $url,
+                'url' => $this->ingestUrl(),
                 'rejected' => (int) $response->json('rejected'),
                 'errors' => $response->json('errors', []),
             ]);
@@ -387,15 +478,25 @@ class HooteryAgent
 
     /**
      * Log a post that did not arrive, so a wrong token or an unreachable
-     * server shows up in the app's log.
+     * server shows up in the app's log. Not part of the public API.
+     *
+     * @internal
      */
-    private function warnAboutFailedDelivery(string $url, ?int $status, string $error): void
+    public function warnAboutFailedDelivery(?int $status, string $error): void
     {
         $this->warnOnce('hootery-agent:delivery-failed', 'Hootery agent could not deliver signals', [
-            'url' => $url,
+            'url' => $this->ingestUrl(),
             'status' => $status,
             'error' => $error,
         ]);
+    }
+
+    /**
+     * The server's ingest door.
+     */
+    private function ingestUrl(): string
+    {
+        return rtrim((string) config('hootery.url'), '/').'/api/ingest';
     }
 
     /**

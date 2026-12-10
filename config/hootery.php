@@ -55,4 +55,15 @@ return [
 
     'mask' => env('HOOTERY_MASK') !== false && preg_match('/^(0|off|no)$/i', (string) env('HOOTERY_MASK')) !== 1,
 
+    /*
+    | Events published with Hootery::event() travel through the app's queue,
+    | on its default connection and, unless one is named here, its default
+    | queue. The send runs off-request, so it gets its own, longer budget in
+    | seconds, both to reach the server and for the whole post.
+    */
+
+    'queue' => env('HOOTERY_QUEUE'),
+
+    'event_timeout' => (float) env('HOOTERY_EVENT_TIMEOUT', 3),
+
 ];
