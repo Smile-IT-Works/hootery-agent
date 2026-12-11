@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
 use Siw\HooteryAgent\HooteryAgent;
 use Siw\HooteryAgent\HooteryAgentServiceProvider;
@@ -15,7 +16,38 @@ it('merges the agent config under the hootery key with safe defaults', function 
         'connect_timeout' => 0.2,
         'timeout' => 0.5,
         'mask' => true,
+        'queue' => null,
+        'event_timeout' => 3.0,
+        'events' => [
+            'namespace' => null,
+            'only' => [],
+            'except' => [],
+            'ignore_commands' => [],
+        ],
     ]);
+});
+
+it('takes the events namespace from the config, without its outer backslashes', function () {
+    config(['hootery.events.namespace' => '\\Domain\\Events\\']);
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('Domain\Events');
+});
+
+it('takes the Events namespace under the app\'s own when none is set', function () {
+    app()->setBasePath(dirname(__DIR__, 2));
+    app()->useAppPath(dirname(__DIR__, 2).'/src');
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('Siw\HooteryAgent\Events');
+});
+
+it('falls back to App\Events when the app\'s namespace cannot be detected, and logs it', function () {
+    Log::spy();
+    app()->useAppPath(sys_get_temp_dir());
+    expect(fn () => app()->getNamespace())->toThrow(RuntimeException::class);
+
+    expect(app(HooteryAgent::class)->eventNamespace())->toBe('App\Events');
+    Log::shouldHaveReceived('warning')->once()->withArgs(fn (string $message, array $context): bool => $message === 'Hootery agent could not detect the app namespace'
+        && $context === ['namespace' => 'App\Events', 'error' => 'Unable to detect application namespace.']);
 });
 
 it('publishes the config file as config/hootery.php', function (string $tag) {
@@ -78,4 +110,33 @@ it('switches masking off only for the usual ways of writing off in HOOTERY_MASK,
     'off' => ['off', false],
     'no' => ['no', false],
     'off in capitals' => ['OFF', false],
+]);
+
+it('falls back to the default timeout when its variable is empty or zero, as that would mean no timeout', function (string $variable, string $key, float $default, string $value) {
+    $_SERVER[$variable] = $_ENV[$variable] = $value;
+
+    $config = require dirname(__DIR__, 2).'/config/hootery.php';
+
+    unset($_SERVER[$variable], $_ENV[$variable]);
+    expect($config[$key])->toBe($default);
+})->with([
+    'the connect timeout' => ['HOOTERY_CONNECT_TIMEOUT', 'connect_timeout', 0.2],
+    'the timeout' => ['HOOTERY_TIMEOUT', 'timeout', 0.5],
+    'the event timeout' => ['HOOTERY_EVENT_TIMEOUT', 'event_timeout', 3.0],
+])->with([
+    'empty' => [''],
+    'zero' => ['0'],
+]);
+
+it('reads a timeout from its variable', function (string $variable, string $key) {
+    $_SERVER[$variable] = $_ENV[$variable] = '1.5';
+
+    $config = require dirname(__DIR__, 2).'/config/hootery.php';
+
+    unset($_SERVER[$variable], $_ENV[$variable]);
+    expect($config[$key])->toBe(1.5);
+})->with([
+    'the connect timeout' => ['HOOTERY_CONNECT_TIMEOUT', 'connect_timeout'],
+    'the timeout' => ['HOOTERY_TIMEOUT', 'timeout'],
+    'the event timeout' => ['HOOTERY_EVENT_TIMEOUT', 'event_timeout'],
 ]);
