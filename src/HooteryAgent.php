@@ -590,10 +590,27 @@ class HooteryAgent
      */
     private function isExcludedEvent(string $name): bool
     {
-        $only = (array) config('hootery.events.only');
+        $only = $this->eventPatterns('only');
 
-        return Str::is((array) config('hootery.events.except'), $name)
+        return Str::is($this->eventPatterns('except'), $name)
             || ($only !== [] && ! Str::is($only, $name));
+    }
+
+    /**
+     * One of the app's event lists as patterns relative to the events
+     * namespace, so a full class name (GameUpdated::class, with or without
+     * a leading backslash) matches the same event as its relative name.
+     *
+     * @return list<string>
+     */
+    private function eventPatterns(string $list): array
+    {
+        $prefix = $this->eventNamespace().'\\';
+
+        return array_values(array_map(
+            fn (mixed $pattern): string => Str::chopStart(ltrim((string) $pattern, '\\'), $prefix),
+            (array) config('hootery.events.'.$list),
+        ));
     }
 
     /**

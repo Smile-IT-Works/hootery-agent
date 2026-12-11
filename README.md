@@ -145,7 +145,7 @@ The lists live in the published `config/hootery.php`:
 | `except` | empty | These events are never sent. Wins over `only`. |
 | `ignore_commands` | empty | Events dispatched while one of these artisan commands runs are not captured. The command is the one that was run: a seeder started by `migrate:fresh --seed` runs under `migrate:fresh`. |
 
-`only` and `except` hold event names relative to the namespace and `ignore_commands` holds command names, all as patterns for `Str::is()`, so `Admin\*` and `migrate:*` work.
+`only` and `except` hold event names relative to the namespace and `ignore_commands` holds command names, all as patterns for `Str::is()`, so `Admin\*` and `migrate:*` work. An event may also be named by its full class name, so `GameUpdated::class` works the same as `GameUpdated`.
 
 ### How events travel
 

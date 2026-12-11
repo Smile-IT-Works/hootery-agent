@@ -336,6 +336,9 @@ it('sends nothing for an event on the except list', function (array $except) {
 })->with([
     'by its name' => [['Admin\TeamSaved']],
     'by a pattern' => [['Admin\*']],
+    'by its class' => [[TeamSaved::class]],
+    'by its class with a leading backslash' => [['\\'.TeamSaved::class]],
+    'by a pattern under the namespace' => [['Workbench\App\Events\Admin\*']],
 ]);
 
 it('sends only the events on the only list once it names any', function (array $only) {
@@ -350,6 +353,9 @@ it('sends only the events on the only list once it names any', function (array $
 })->with([
     'by its name' => [['Admin\TeamSaved']],
     'by a pattern' => [['Admin\*']],
+    'by its class' => [[TeamSaved::class]],
+    'by its class with a leading backslash' => [['\\'.TeamSaved::class]],
+    'by a pattern under the namespace' => [['Workbench\App\Events\Admin\*']],
 ]);
 
 it('lets the except list win over the only list', function () {
