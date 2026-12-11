@@ -73,10 +73,11 @@ return [
     | app dispatches it, by its class name relative to that namespace
     | (GameUpdated, Admin\TeamSaved) and never with what the event holds.
     | Without a namespace here it is Events under the app's own (App\Events).
-    | The lists hold such names as patterns for Str::is() (Admin\*): once
-    | `only` names any, just those are sent; `except` is never sent and wins
-    | over `only`. Events dispatched while an artisan command listed in
-    | `ignore_commands` runs (db:seed, migrate:*) are not captured.
+    | The lists hold such names as patterns for Str::is() (Admin\*), and a
+    | full class name (GameUpdated::class) works the same: once `only` names
+    | any, just those are sent; `except` is never sent and wins over `only`.
+    | Events dispatched while an artisan command listed in `ignore_commands`
+    | runs (db:seed, migrate:*) are not captured.
     */
 
     'events' => [
